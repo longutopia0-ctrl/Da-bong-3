@@ -1,0 +1,11 @@
+export const PITCH_LENGTH = 36; // X axis: -18 to +18
+export const PITCH_WIDTH = 22;  // Z axis: -11 to +11
+export const HALF_L = PITCH_LENGTH / 2;
+export const HALF_W = PITCH_WIDTH / 2;
+export const GOAL_WIDTH = 4.6;
+export const GOAL_HEIGHT = 2.15;
+export const GOAL_TOP_DEPTH = 0.85;
+export const GOAL_DEPTH = 1.45;
+export const GOAL_POST_RADIUS = 0.07;
+export const BOX_DEPTH = 6.2;
+export const BOX_WIDTH = 10.6;
