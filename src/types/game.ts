@@ -23,7 +23,9 @@ export type PlayerAnimState =
   | 'gkDiveLeftHigh'
   | 'gkDiveRightHigh'
   | 'gkJumpParry'
+  | 'gkFall'
   | 'gkSpread1v1'
+  | 'gkLegSave'
   | 'gkThrow'
   | 'gkPunt';
 
@@ -208,6 +210,9 @@ export interface BookGameConfig {
     lightShotSpeed: number;          // m/s
     mediumShotSpeed: number;         // m/s
     highShotSpeed: number;           // m/s
+    lightPassSpeed: number;          // m/s (separate pass power tier - Light)
+    mediumPassSpeed: number;         // m/s (separate pass power tier - Medium)
+    highPassSpeed: number;           // m/s (separate pass power tier - High)
   };
 }
 
@@ -326,6 +331,19 @@ export interface ShotTelemetry {
   timestamp: number;
 }
 
+export interface PassTelemetry {
+  playerId: string;
+  team: TeamId;
+  powerPct: number;       // 0..100
+  tier: ShotPowerTier;
+  passStyleLabel: string;
+  accuracyPct: number;
+  foot: PreferredFoot;
+  distanceMeters: number;
+  isLoft: boolean;
+  timestamp: number;
+}
+
 export interface RadarPlayerMarker {
   id: string;
   team: TeamId;
@@ -397,6 +415,7 @@ export interface MatchHUDState {
   refereeCall: string;
   refereeCallType: 'info' | 'foul' | 'goal' | 'setpiece';
   lastShot: ShotTelemetry | null;
+  lastPass?: PassTelemetry | null;
   aiFocusSummary: string;
   isPaused: boolean;
   simSpeed: number;
@@ -418,6 +437,7 @@ export interface LiveMatchSnapshot {
   kickoffTeam: TeamId;
   lastGoalTeam: TeamId | null;
   lastShot: ShotTelemetry | null;
+  lastPass?: PassTelemetry | null;
   aiFocusSummary: string;
   ball: BallEntity;
   players: PlayerEntity[];

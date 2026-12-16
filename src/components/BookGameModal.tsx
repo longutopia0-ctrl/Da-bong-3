@@ -1435,7 +1435,7 @@ export const BookGameModal: React.FC<BookGameModalProps> = ({
               />
 
               <SliderSection
-                title="4. Vật lý & Lực sút (7 thanh kéo)"
+                title="4. Vật lý, Lực sút & Lực chuyền (10 thanh kéo)"
                 isOpen={openSections.physics}
                 onToggle={() => toggleSection('physics')}
                 sectionRef={(el) => {
@@ -1490,13 +1490,25 @@ export const BookGameModal: React.FC<BookGameModalProps> = ({
                         onChange({ ...config, physics: { ...config.physics, weakFootFactor: v } })
                       }
                     />
+                    <SliderRow
+                      label="Lực chuyền Nhẹ"
+                      hint="Banh đi nhẹ, độ chính xác cao nhất cho cự ly ngắn."
+                      value={config.physics.lightPassSpeed}
+                      min={5.0}
+                      max={11.0}
+                      step={0.5}
+                      unit=" m/s"
+                      onChange={(v) =>
+                        onChange({ ...config, physics: { ...config.physics, lightPassSpeed: v } })
+                      }
+                    />
                   </>
                 }
                 rightColumn={
                   <>
                     <SliderRow
                       label="Lực sút Nhẹ"
-                      hint="Tốc độ bóng cho kiểu đặt lòng nhẹ / lốp."
+                      hint="Banh đi nhẹ, đặt lòng chuẩn xác nhất."
                       value={config.physics.lightShotSpeed}
                       min={10}
                       max={17}
@@ -1508,7 +1520,7 @@ export const BookGameModal: React.FC<BookGameModalProps> = ({
                     />
                     <SliderRow
                       label="Lực sút Trung Bình"
-                      hint="Tốc độ bóng cho kiểu xoáy cứa lòng / vô-lê."
+                      hint="Tốc độ TB, cứa lòng/sệt độ chính xác cao."
                       value={config.physics.mediumShotSpeed}
                       min={16}
                       max={23}
@@ -1520,14 +1532,38 @@ export const BookGameModal: React.FC<BookGameModalProps> = ({
                     />
                     <SliderRow
                       label="Lực sút Cao"
-                      hint="Tốc độ bóng tối đa cho sút uy lực / sệt căng."
+                      hint="Banh bay nhanh mạnh nhất nhưng độ chính xác thấp (dễ lệch/vọt xà)."
                       value={config.physics.highShotSpeed}
                       min={22}
-                      max={32}
+                      max={30}
                       step={0.5}
                       unit=" m/s"
                       onChange={(v) =>
                         onChange({ ...config, physics: { ...config.physics, highShotSpeed: v } })
+                      }
+                    />
+                    <SliderRow
+                      label="Lực chuyền Trung Bình"
+                      hint="Chuyền vừa lực, độ chính xác cao cho tuyến giữa."
+                      value={config.physics.mediumPassSpeed}
+                      min={10.0}
+                      max={17.5}
+                      step={0.5}
+                      unit=" m/s"
+                      onChange={(v) =>
+                        onChange({ ...config, physics: { ...config.physics, mediumPassSpeed: v } })
+                      }
+                    />
+                    <SliderRow
+                      label="Lực chuyền Cao"
+                      hint="Phất dài / căng ngang nhanh mạnh nhưng độ chính xác thấp."
+                      value={config.physics.highPassSpeed}
+                      min={15.0}
+                      max={24.5}
+                      step={0.5}
+                      unit=" m/s"
+                      onChange={(v) =>
+                        onChange({ ...config, physics: { ...config.physics, highPassSpeed: v } })
                       }
                     />
                   </>

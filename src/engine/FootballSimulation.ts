@@ -8,6 +8,7 @@ import {
   LiveMatchSnapshot,
   MatchHUDState,
   MatchPhase,
+  PassTelemetry,
   PlayerEntity,
   PreferredFoot,
   RefereeState,
@@ -138,7 +139,9 @@ export function evaluateThrowInPlan(
               false,
               laneOpen,
               mateSpace,
-              takerEnemyDist
+              takerEnemyDist,
+              false,
+              config.physics
             ).speed,
             vy: 0.35,
           };
@@ -329,7 +332,9 @@ export function evaluateCornerPlan(
       false,
       edgeLaneOpen,
       edgeSpace,
-      5.0
+      5.0,
+      false,
+      config.physics
     );
     return {
       pattern: 'GROUND_EDGE_TWO',
@@ -375,6 +380,7 @@ export class FootballSimulation {
   public clockSec = 0;
   public half: 1 | 2 = 1;
   public lastShot: ShotTelemetry | null = null;
+  public lastPass: PassTelemetry | null = null;
   public aiFocusSummary = 'Đang khởi động trận đấu 5v5';
 
   private config: BookGameConfig;
@@ -567,6 +573,7 @@ export class FootballSimulation {
     this.clockSec = 0;
     this.half = 1;
     this.lastShot = null;
+    this.lastPass = null;
     this.teamNotes.home.clearAllPending();
     this.teamNotes.away.clearAllPending();
     this.pendingRestartReason = '';
@@ -611,6 +618,7 @@ export class FootballSimulation {
       kickoffTeam: this.kickoffTeam,
       lastGoalTeam: this.lastGoalTeam,
       lastShot: this.lastShot,
+      lastPass: this.lastPass,
       aiFocusSummary: this.aiFocusSummary,
       ball: this.ball,
       players: this.players,
@@ -652,6 +660,7 @@ export class FootballSimulation {
     this.kickoffTeam = restored.kickoffTeam;
     this.lastGoalTeam = restored.lastGoalTeam;
     this.lastShot = restored.lastShot;
+    this.lastPass = restored.lastPass ?? null;
     this.aiFocusSummary = restored.aiFocusSummary;
     this.ball = restored.ball;
     this.referee = restored.referee;
@@ -927,6 +936,7 @@ export class FootballSimulation {
       refereeCall: this.referee.lastCall,
       refereeCallType: this.referee.lastCallType,
       lastShot: this.lastShot,
+      lastPass: this.lastPass,
       aiFocusSummary: this.aiFocusSummary,
       isPaused,
       simSpeed,
@@ -1286,7 +1296,16 @@ export class FootballSimulation {
             : null;
         const spd = gkLoft
           ? gkLoft.speed
-          : computeCalibratedPassSpeed(this.config.physics.turfFriction, d, false, 0.8, 4.0, 5.0).speed;
+          : computeCalibratedPassSpeed(
+              this.config.physics.turfFriction,
+              d,
+              false,
+              0.8,
+              4.0,
+              5.0,
+              false,
+              this.config.physics
+            ).speed;
         this.kickBall(
           taker,
           aimX,
@@ -1593,7 +1612,7 @@ export class FootballSimulation {
         p.vz *= damp;
         p.x = clamp(p.x + p.vx * dt, -HALF_L - 1, HALF_L + 1);
         p.z = clamp(p.z + p.vz * dt, -HALF_W - 1, HALF_W + 1);
-        p.animState = 'nutmegged';
+        p.animState = p.role === 'GK' ? 'gkFall' : 'nutmegged';
         continue;
       }
 
@@ -1731,11 +1750,24 @@ export class FootballSimulation {
             ? Math.max(0.90, this.config.physics.weakFootFactor)
             : this.config.physics.weakFootFactor;
 
-    const weakScatterRad =
-      isWeakFoot && anim !== 'gkThrow'
-        ? (this.rng.next() - 0.5) * (1 - this.config.physics.weakFootFactor) * 0.36
+    const effectivePassSpeed = speed * footMult;
+    const passPowerPct = clamp(
+      Math.round((effectivePassSpeed / Math.max(12, this.config.physics.highPassSpeed)) * 100),
+      18,
+      100
+    );
+    const passTier: ShotPowerTier = passPowerPct <= 46 ? 'LIGHT' : passPowerPct <= 76 ? 'MEDIUM' : 'HIGH';
+    const tierScatterRad =
+      anim === 'pass' || anim === 'header'
+        ? passTier === 'LIGHT'
+          ? 0.012
+          : passTier === 'MEDIUM'
+            ? 0.032
+            : 0.088
         : 0;
-    let finalKickYaw = normalizeAngle(kickYaw + weakScatterRad);
+    const weakScatterRad =
+      (isWeakFoot && anim !== 'gkThrow' ? (1 - this.config.physics.weakFootFactor) * 0.36 : 0) + tierScatterRad;
+    let finalKickYaw = normalizeAngle(kickYaw + (weakScatterRad > 0 ? (this.rng.next() - 0.5) * weakScatterRad : 0));
 
     if (isPassLike) {
       const projX = clamp(b.x + Math.sin(finalKickYaw) * d, -HALF_L + 1.15, HALF_L - 1.15);
@@ -1743,8 +1775,8 @@ export class FootballSimulation {
       finalKickYaw = Math.atan2(projX - b.x, projZ - b.z);
     }
 
-    b.vx = Math.sin(finalKickYaw) * speed * footMult;
-    b.vz = Math.cos(finalKickYaw) * speed * footMult;
+    b.vx = Math.sin(finalKickYaw) * effectivePassSpeed;
+    b.vz = Math.cos(finalKickYaw) * effectivePassSpeed;
     b.vy = vy;
     b.spinY = spinY;
     b.lastTouchTeam = p.team;
@@ -1767,7 +1799,7 @@ export class FootballSimulation {
     }
     if (receiver && receiver.team === p.team) {
       b.passTargetId = receiver.id;
-      const estFlight = d / Math.max(5.5, speed * footMult);
+      const estFlight = d / Math.max(5.5, effectivePassSpeed);
       b.passProtectTimer =
         anim === 'gkThrow' || anim === 'gkPunt'
           ? clamp(estFlight + 0.35, 0.85, 1.95)
@@ -1781,6 +1813,43 @@ export class FootballSimulation {
     } else {
       b.passTargetId = null;
       b.passProtectTimer = 0;
+    }
+
+    if (anim === 'pass' || anim === 'header' || anim === 'gkThrow' || anim === 'gkPunt') {
+      const staminaPenalty = p.stamina < 85 ? Math.round((1 - clamp(p.stamina / 85, 0, 1)) * 14) : 0;
+      const basePassAcc = passTier === 'LIGHT' ? 93 : passTier === 'MEDIUM' ? 82 : 52;
+      const passAccPct = clamp(
+        basePassAcc - (isWeakFoot ? 14 : 0) - (Math.abs(angleDiff) > 0.65 ? 9 : 0) - staminaPenalty,
+        24,
+        97
+      );
+      const isLoftPass = vy >= 1.8;
+      const passStyleLabel =
+        anim === 'gkThrow'
+          ? 'GK ném bóng'
+          : anim === 'gkPunt'
+            ? 'GK phát bóng'
+            : anim === 'header'
+              ? 'Đánh đầu chuyền'
+              : isLoftPass
+                ? 'Chuyền bổng'
+                : passTier === 'LIGHT'
+                  ? 'Chuyền nhẹ chính xác'
+                  : passTier === 'MEDIUM'
+                    ? 'Chuyền TB ổn định'
+                    : 'Chuyền mạnh vượt tuyến';
+      this.lastPass = {
+        playerId: p.id,
+        team: p.team,
+        powerPct: passPowerPct,
+        tier: passTier,
+        passStyleLabel,
+        accuracyPct: passAccPct,
+        foot: useFoot,
+        distanceMeters: Number(d.toFixed(1)),
+        isLoft: isLoftPass,
+        timestamp: performance.now(),
+      };
     }
 
     p.activeFoot = useFoot;
@@ -1854,10 +1923,18 @@ export class FootballSimulation {
     const staminaSpeedMult = 0.84 + 0.16 * staminaFactor;
     const finalSpeed = baseSpeed * postureFactor * footMult * staminaSpeedMult;
 
+    const powerPct = clamp(Math.round((finalSpeed / this.config.physics.highShotSpeed) * 100), 15, 100);
+    const effectiveTier: ShotPowerTier = powerPct <= 56 ? 'LIGHT' : powerPct <= 78 ? 'MEDIUM' : 'HIGH';
+    const powerScatterScale = isPenalty ? 0.25 : 1.0;
+    const shotPowerScatterRad =
+      (effectiveTier === 'LIGHT' ? 0.012 : effectiveTier === 'MEDIUM' ? 0.032 : 0.092) * powerScatterScale;
     const postureScatterRad = postureAligned ? 0 : clamp((postureDelta - 0.52) * 0.115, 0.025, 0.16);
     const staminaScatterRad = (1 - staminaFactor) * 0.085;
     const weakScatterRad =
-      (isWeakFoot ? (1 - this.config.physics.weakFootFactor) * 0.48 : 0) + postureScatterRad + staminaScatterRad;
+      (isWeakFoot ? (1 - this.config.physics.weakFootFactor) * 0.48 : 0) +
+      postureScatterRad +
+      staminaScatterRad +
+      shotPowerScatterRad;
     const finalShotYaw = normalizeAngle(
       shotYaw + (weakScatterRad > 0 ? (this.rng.next() - 0.5) * weakScatterRad : 0)
     );
@@ -1888,17 +1965,20 @@ export class FootballSimulation {
     p.actionTimer = 0.30;
     p.cooldown = 0.36;
 
-    const powerPct = clamp(Math.round((finalSpeed / this.config.physics.highShotSpeed) * 100), 15, 100);
-    const effectiveTier: ShotPowerTier = powerPct <= 38 ? 'LIGHT' : powerPct <= 70 ? 'MEDIUM' : 'HIGH';
-    const powerRatio = clamp(powerPct / 100, 0.2, 1.0);
-    const expBonus = clamp(Number.isFinite(extra?.aimPointsExp) ? (extra?.aimPointsExp ?? 0) : 0, 0, 10) * 1.1;
+    const expBonus = clamp(Number.isFinite(extra?.aimPointsExp) ? (extra?.aimPointsExp ?? 0) : 0, 0, 10) * 0.9;
     const weakAccPenalty = isWeakFoot ? 17 : 0;
     const staminaAccPenalty = Math.round((1 - staminaFactor) * 18);
     const postureAccBonus = postureAligned
-      ? Math.round((1 - postureDelta / 0.52) * 8)
+      ? Math.round((1 - postureDelta / 0.52) * 5)
       : -Math.round(clamp((postureDelta - 0.52) * 19, 7, 24));
+    const tierBaseAcc =
+      effectiveTier === 'LIGHT'
+        ? 91
+        : effectiveTier === 'MEDIUM'
+          ? 80 - clamp((powerPct - 56) * 0.35, 0, 8)
+          : 48 - clamp((powerPct - 78) * 0.65, 0, 16);
     const accPct = clamp(
-      Math.round((89 - powerRatio * 37) * (0.72 + accuracyScore * 0.28) + expBonus + postureAccBonus - weakAccPenalty - staminaAccPenalty),
+      Math.round(tierBaseAcc + expBonus + postureAccBonus - weakAccPenalty - staminaAccPenalty),
       22,
       96
     );

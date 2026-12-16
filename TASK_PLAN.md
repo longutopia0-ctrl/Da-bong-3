@@ -1,39 +1,17 @@
-# TASK PLAN — Target: v0.19.0 → v0.20.0
+# TASK PLAN — Target: v0.23.0 → v0.24.0
 
 ## Scope
-- **IN (Box-Only Headers & Stamina, New Chest-to-Feet Control, 65% Dynamic Long-Shot + Wing Cross to Far Post, 20s Stamina, GK Slow Back-Pass Advance & Box/Near-Box Threat Closing + Far-Post CB/MF Sync, GK Dive Glide + 0.60s Ground Recovery, +7% Far Long-Shot GK Reflexes, Attacking-Corner Throw-In Penalty-Spot FW, Calibrated L/M/H Curved Shots, Box High Straight Rockets):**
-  1. **Box-Only Headers & Header/Jump Stamina (`OutfieldAI.ts`):**
-     - Remove long-range header-goal attempts & forward long-header clearances toward enemy GK; allow goal-bound headers ONLY inside box or near box line (`<= BOX_DEPTH + 3.6`), OR immediately with `HEADER_POWER` when goal mouth is wide open/empty.
-     - Outside near-box range: header-pass only on clear catchable/scoring openings or head safely backward if trapped (`bí`).
-     - Deduct stamina on heading (`-1.8`) and jumping (`-1.1/s`).
-  2. **Chest-to-Feet Ball Control (`OutfieldAI.ts`):**
-     - Replace old aerial trap with new chest-to-feet control (`Đỡ ngực xuống chân`) on incoming kicked or headed passes when front space toward GK is clear and defenders (`CB`/`MF`) are behind or unblocking ahead.
-  3. **65% Dynamic Corner-Shot Gate, Best Card + Memory & Wing Fast-Dribble -> Far-Post (`cột 2`) Cross (`TacticalEvaluation.ts`, `OutfieldAI.ts`):**
-     - Remove aggressive long-shot priority; shoot from afar (`>= 13.0m`) ONLY when a goal-mouth corner reaches `>= 65%` dynamic scoring probability (updating live with GK movement, angle narrowing, advancing) or goal is empty.
-     - Pick highest-probability shot card and boost proven scoring situational card (`activeStyle` with `points > 0 && failStreak === 0`).
-     - When far (`>= 10.5m`) and central lane is blocked or shot prob `< 65%`, fast-dribble down open wing flank and loft-cross to far-post (`cột 2`) teammate, who prioritizes `HEADER_POWER` on open crosses.
-  4. **20s Stamina Lifetime (`OutfieldAI.ts`):**
-     - Reduce full-sprint stamina duration from `30s` (`-3.33/s`) to `20s` (`-5.0/s`; fast-dribble `-3.5/s`) with 2 GKs exempt.
-  5. **GK Slow Back-Pass Rush, Threat Closing & CB/MF Far-Post Marking (`GoalkeeperAI.ts`):**
-     - On slow unthreatened friendly back-passes, GK runs out early to collect & distribute immediately instead of waiting on goal line.
-     - When enemy FW threatens near ball / inside box / near outside box line (`<= BOX_DEPTH + 2.3`), GK advances to hold medium close distance directly along shooting ray to smother rising shots, while `CB`/`MF` mark the remaining off-ball runner to block `cột 2`.
-  6. **GK Dive Glide + 0.60s Recovery & +7% Far Long-Shot Reflexes (`GoalkeeperAI.ts`, `OutfieldAI.ts`, `PlayerModel.ts`):**
-     - Fix dive-in-place damping: preserve lateral dive glide during active lunge (`~0.30s`), then `~0.60s` prone ground lie & push-up stand-up recovery (`actionDuration = 0.90s`).
-     - Add `+7%` reflex/tracking/anticipation boost strictly for shots from far outside box (`>= BOX_DEPTH + 3.5m`), NOT near box line.
-  7. **Attacking-Corner Throw-In Penalty-Spot FW (`RefereeSystem.ts`, `FootballSimulation.ts`):**
-     - On `THROW_IN` near opponent's goal flank (`sp.x * atkDir >= HALF_L - 8.5`), position attacking FW at penalty spot inside box ready to receive and head/shoot.
-  8. **Calibrated Left/Right `FINESSE_CURVE` (Low/Mid/High) & Box High `POWER_ROCKET` (`OutfieldAI.ts`, `FootballSimulation.ts`):**
-     - Calibrate `FINESSE_CURVE` with exact `BallPhysics` trajectory solver for both `LEFT` (right-to-left bend) and `RIGHT` (left-to-right bend) across `LOW`, `MID`, and `HIGH`/`TOP_A`.
-     - Inside-box `HIGH`/`TOP_A` `POWER_ROCKET`: boosted velocity, straight zero-spin laser (`spinY = 0`); outside box remains straight zero-spin for `+7%` GK long-shot read.
-- **OUT OF SCOPE (DO NOT TOUCH):** `LearningNotesStore` v2 schema, `saveVersion: 3`, BookGame UI/modals, pitch dimensions.
+- IN:
+  1. **Teammate Back-Pass Pickup vs Outside-Box Foot Law (`GoalkeeperAI.ts`, `OutfieldAI.ts`):** Allow GK to catch/hold passes from ANY player (including teammates) inside own penalty box; strictly require feet (`gkPunt`) outside own penalty box; forbid any player from tackling/stealing while GK holds the ball (`inGKHandsId`); make GK visually scan & identify teammates (`>= 0.92s`) before distributing.
+  2. **Back-Pass Advance, 2v1 Hold vs 1v1 Smother Dive (`lăn xả`) & Stalking (`GoalkeeperAI.ts`):** Advance proactively upfield into the box/zone to collect friendly back-passes quickly instead of waiting on the goal line; when opponents threaten the back-pass: hold/guard distance if `>= 2` attackers threaten, rush & execute a low curved full-stretch smother dive (`lăn xả`) to hug the ball if `1` attacker is inside dive reach, or stalk/cut the shooting lane (`ám sát chặn lối sút`) & read 1v1 if too far to dive.
+  3. **GK Tactical Commands for CB & MF (`GoalkeeperAI.ts`, `OutfieldAI.ts`):** Expand GK commands so when danger splits wings (e.g., ball on right, uncovered threat on left), GK focuses on the ball side while commanding CB to tightly mark the dangerous side opponent and MF to tightly press/harry the ball carrier (`bám sát làm khó người giữ banh`), alongside stranded-goal and 1v2/cột hai support.
+  4. **Foot/Leg Saves, Tight Near-Post Angle, Priority Diving & Zone Catch/Push (`GoalkeeperAI.ts`):** Add realistic leg/foot physical contact capsule (`LEG` -> `gkLegSave`); clamp wide/wing angles tightly onto near post (`khép góc thật kín` with zero gap); trigger dives ONLY for wide/curving/high-corner threats out of standing arm reach (never diving for straight chest-level shots); catch chest-center balls into hands, push left/right side shots wide, and tip head/Top-A shots over/wide.
+  5. **Upgraded GK Biomechanical Animations (`types/game.ts`, `PlayerModel.ts`):** Add `gkLegSave`, flatten `gkDive*Low` for fast turf dives (`lăn xả`) with straight outstretched arms & extended legs, and angle `gkDive*High` diagonally upward (`bay xéo lên góc cao`) for Top-A saves.
+  6. **Project Brain & Regression Tests (`tests/goalkeeper.test.ts`, `tests/ai_and_learning.test.ts`, `src/config/bookGameDefaults.ts`, `PROJECT_BIBLE.md`):** Update docs/tests and run full verification (`npm test`, `compile_applet`, `lint_applet`).
+- OUT OF SCOPE (DO NOT TOUCH):
+  - BallPhysics post/net geometry, Referee set-piece walls, Outfield FW breakaway/tackling/vision logic (`v0.23.0`), HUD/BookGame React components.
 
 ## Tasks
-- [x] T1: Update GK slow back-pass advance, threat closing near/in box + CB/MF `cột 2` marking, `+7%` far long-shot reflexes, and dive glide + `0.60s` recovery (`GoalkeeperAI.ts`, `OutfieldAI.ts`, `PlayerModel.ts`).
-- [x] T2: Implement box-only headers + jump/header stamina, new chest-to-feet control, `65%` dynamic long-shot gate + scored card priority, wing fast-dribble + far-post cross, and `20s` stamina (`TacticalEvaluation.ts`, `OutfieldAI.ts`).
-- [x] T3: Fix attacking-corner `THROW_IN` FW penalty-spot positioning (`RefereeSystem.ts`, `FootballSimulation.ts`).
-- [x] T4: Fix `FINESSE_CURVE` L/R arcs (Low/Mid/High) & inside-box high straight `POWER_ROCKET` (`OutfieldAI.ts`, `FootballSimulation.ts`).
-- [x] T5: Update & add unit tests and run `npm test`, `compile_applet`, and `lint_applet`.
-- [x] T6: Update `PROJECT_BIBLE.md`, `TASK_PLAN.md`, and `package.json` (`0.20.0`) after all checks pass.
-
-## End-of-Phase Gate
-- [x] All checks verified PASS (`npm test`, `compile_applet`, `lint_applet`).
+- [x] T1: `src/types/game.ts`, `src/engine/PlayerModel.ts` — Add `'gkLegSave'` state, upgrade low turf dive (`lăn xả`) with straight arms/legs, and angle high dive diagonally toward Top-A corner.
+- [x] T2: `src/engine/GoalkeeperAI.ts`, `src/engine/OutfieldAI.ts` — Back-pass box catch / outside-box foot rule, proactive back-pass advance (1v1 smother vs 2v1 hold vs stalk), GK side-split CB/MF commands, leg save physics, tight wing near-post angle, priority diving, chest/side/head catch-vs-push, and scan-before-pass cadence.
+- [x] T3: `src/config/bookGameDefaults.ts`, `tests/goalkeeper.test.ts`, `tests/ai_and_learning.test.ts` — Update GK BookGame docs, align back-pass rule test, add comprehensive `v0.24.0` tests, and verify full PASS + sync `PROJECT_BIBLE.md`.

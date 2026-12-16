@@ -117,7 +117,9 @@ export const MatchHUD: React.FC<MatchHUDProps> = ({
   }, [hud.phase]);
 
   const shot = hud.lastShot;
+  const pass = hud.lastPass;
   const showShotBar = shot && performance.now() - shot.timestamp < 3200;
+  const showPassBar = pass && performance.now() - pass.timestamp < 2800;
   const radarPlayers = hud.radarPlayers ?? [];
   const ballPos = hud.ballPos ?? { x: 0, z: 0 };
   const leftGoalHome = hud.half === 1;
@@ -550,49 +552,81 @@ export const MatchHUD: React.FC<MatchHUDProps> = ({
         </div>
       )}
 
-      {/* Bottom Area: AI Shot Power Bar + Collapsible Camera Dock + Mobile Zoom/Pan */}
+      {/* Bottom Area: Separate AI Pass & Shot Power Bars + Collapsible Camera Dock + Mobile Zoom/Pan */}
       <div className="flex flex-col items-center gap-2">
-        {/* AI Shot Power Telemetry Bar (appears briefly on AI shots) */}
-        {showShotBar && shot && (
-          <div className="bg-slate-950/92 border border-slate-700 rounded-lg px-3 py-2 w-72 sm:w-80 shadow-xl">
-            <div className="flex items-center justify-between text-[11px] font-semibold mb-1 gap-2">
-              <span className={`truncate ${shot.team === 'home' ? 'text-sky-400' : 'text-red-400'}`}>
-                {shot.isOneTouch ? '1 Chạm · ' : ''}
-                {shot.shotStyleLabel ||
-                  `Lực sút AI · ${shot.tier === 'LIGHT' ? 'Nhẹ' : shot.tier === 'MEDIUM' ? 'Trung bình' : 'Cao'}`}
-                {shot.curveDirection && shot.curveDirection !== 'NONE'
-                  ? ` (${shot.curveDirection === 'LEFT' ? 'Xoáy trái' : 'Xoáy phải'})`
-                  : ''}
-              </span>
-              <span className="font-mono-num tabular-nums text-slate-200 shrink-0">
-                {shot.powerPct}% · {shot.foot === 'left' ? 'Trái' : 'Phải'}
-              </span>
-            </div>
-            <div className="w-full h-2 bg-slate-800 rounded-full overflow-hidden">
-              <div
-                className={`h-full transition-all duration-150 ${
-                  shot.tier === 'LIGHT'
-                    ? 'bg-emerald-400'
-                    : shot.tier === 'MEDIUM'
-                      ? 'bg-amber-400'
-                      : 'bg-rose-500'
-                }`}
-                style={{ width: `${shot.powerPct}%` }}
-              />
-            </div>
-            <div className="flex justify-between text-[10px] text-slate-400 mt-1 tabular-nums gap-2">
-              <span className="truncate">
-                Chuẩn: {shot.accuracyPct}%
-                {typeof shot.goalProbPct === 'number' ? ` · Tỷ lệ ăn bàn: ${shot.goalProbPct}%` : ''}
-                {!shot.bestCornerLabel?.includes('·') && shot.shotHeightMode
-                  ? ` · ${shot.shotHeightMode === 'LOW' ? 'Thấp' : shot.shotHeightMode === 'HIGH' ? 'Cao/Xà' : 'Tầm TB'}`
-                  : ''}
-              </span>
-              <span className="shrink-0 truncate max-w-[58%]">
-                {shot.bestCornerLabel ? `${shot.bestCornerLabel} · ` : ''}
-                {shot.postureAligned ? 'Đúng tư thế' : 'Lệch tư thế'}
-              </span>
-            </div>
+        {(showPassBar || showShotBar) && (
+          <div className="flex flex-wrap items-end justify-center gap-2 max-w-full">
+            {showPassBar && pass && (
+              <div className="bg-slate-950/92 border border-slate-700/90 rounded-lg px-3 py-2 w-64 sm:w-72 shadow-xl">
+                <div className="flex items-center justify-between text-[11px] font-semibold mb-1 gap-2">
+                  <span className={`truncate ${pass.team === 'home' ? 'text-sky-400' : 'text-red-400'}`}>
+                    Lực Chuyền · {pass.passStyleLabel}
+                  </span>
+                  <span className="font-mono-num tabular-nums text-slate-200 shrink-0">
+                    {pass.powerPct}% · {pass.tier === 'LIGHT' ? 'Nhẹ' : pass.tier === 'MEDIUM' ? 'TB' : 'Cao'}
+                  </span>
+                </div>
+                <div className="w-full h-2 bg-slate-800 rounded-full overflow-hidden">
+                  <div
+                    className={`h-full transition-all duration-150 ${
+                      pass.tier === 'LIGHT'
+                        ? 'bg-emerald-400'
+                        : pass.tier === 'MEDIUM'
+                          ? 'bg-cyan-400'
+                          : 'bg-orange-500'
+                    }`}
+                    style={{ width: `${pass.powerPct}%` }}
+                  />
+                </div>
+                <div className="flex justify-between text-[10px] text-slate-400 mt-1 tabular-nums gap-2">
+                  <span>Chuẩn: {pass.accuracyPct}% · {pass.distanceMeters}m</span>
+                  <span>{pass.isLoft ? 'Chuyền bổng' : 'Chuyền sệt'} · {pass.foot === 'left' ? 'Trái' : 'Phải'}</span>
+                </div>
+              </div>
+            )}
+
+            {showShotBar && shot && (
+              <div className="bg-slate-950/92 border border-slate-700 rounded-lg px-3 py-2 w-72 sm:w-80 shadow-xl">
+                <div className="flex items-center justify-between text-[11px] font-semibold mb-1 gap-2">
+                  <span className={`truncate ${shot.team === 'home' ? 'text-sky-400' : 'text-red-400'}`}>
+                    Lực Sút · {shot.isOneTouch ? '1 Chạm · ' : ''}
+                    {shot.shotStyleLabel ||
+                      (shot.tier === 'LIGHT' ? 'Nhẹ' : shot.tier === 'MEDIUM' ? 'Trung bình' : 'Cao')}
+                    {shot.curveDirection && shot.curveDirection !== 'NONE'
+                      ? ` (${shot.curveDirection === 'LEFT' ? 'Xoáy trái' : 'Xoáy phải'})`
+                      : ''}
+                  </span>
+                  <span className="font-mono-num tabular-nums text-slate-200 shrink-0">
+                    {shot.powerPct}% · {shot.foot === 'left' ? 'Trái' : 'Phải'}
+                  </span>
+                </div>
+                <div className="w-full h-2 bg-slate-800 rounded-full overflow-hidden">
+                  <div
+                    className={`h-full transition-all duration-150 ${
+                      shot.tier === 'LIGHT'
+                        ? 'bg-emerald-400'
+                        : shot.tier === 'MEDIUM'
+                          ? 'bg-amber-400'
+                          : 'bg-rose-500'
+                    }`}
+                    style={{ width: `${shot.powerPct}%` }}
+                  />
+                </div>
+                <div className="flex justify-between text-[10px] text-slate-400 mt-1 tabular-nums gap-2">
+                  <span className="truncate">
+                    Chuẩn: {shot.accuracyPct}%
+                    {typeof shot.goalProbPct === 'number' ? ` · Góc mở: ${shot.goalProbPct}%` : ''}
+                    {!shot.bestCornerLabel?.includes('·') && shot.shotHeightMode
+                      ? ` · ${shot.shotHeightMode === 'LOW' ? 'Thấp' : shot.shotHeightMode === 'HIGH' ? 'Cao/Xà' : 'Tầm TB'}`
+                      : ''}
+                  </span>
+                  <span className="shrink-0 truncate max-w-[58%]">
+                    {shot.bestCornerLabel ? `${shot.bestCornerLabel} · ` : ''}
+                    {shot.postureAligned ? 'Đúng tư thế' : 'Lệch tư thế'}
+                  </span>
+                </div>
+              </div>
+            )}
           </div>
         )}
 

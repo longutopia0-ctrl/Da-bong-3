@@ -223,12 +223,12 @@ export const DEFAULT_BOOKGAME_CONFIG: BookGameConfig = {
     headerCooldownSec: 1.5,
   },
   gkAI: {
-    rush1v1TriggerDist: 9.2,
-    angleNarrowStrength: 0.78,
-    baitOpenBias: 0.14,
-    parryPowerThreshold: 15.5,
+    rush1v1TriggerDist: 9.8,
+    angleNarrowStrength: 0.88,
+    baitOpenBias: 0.07,
+    parryPowerThreshold: 17.5,
     safePassMinDist: 4.5,
-    handReachMeters: 0.74,
+    handReachMeters: 0.86,
     allowCbCommand: true,
   },
   referee: {
@@ -244,9 +244,12 @@ export const DEFAULT_BOOKGAME_CONFIG: BookGameConfig = {
     ballRestitution: 0.68,
     postureAlignmentWeight: 0.8,
     weakFootFactor: 0.78,
-    lightShotSpeed: 13.5,
-    mediumShotSpeed: 19.5,
-    highShotSpeed: 26.5,
+    lightShotSpeed: 12.8,
+    mediumShotSpeed: 19.0,
+    highShotSpeed: 25.8,
+    lightPassSpeed: 7.5,
+    mediumPassSpeed: 13.0,
+    highPassSpeed: 18.8,
   },
 };
 
@@ -277,7 +280,7 @@ export function clampConfig(cfg: BookGameConfig): BookGameConfig {
   c.gkAI.baitOpenBias = clampRange(c.gkAI.baitOpenBias, 0, 0.4);
   c.gkAI.parryPowerThreshold = clampRange(c.gkAI.parryPowerThreshold, 12.0, 24.0);
   c.gkAI.safePassMinDist = clampRange(c.gkAI.safePassMinDist, 2.5, 8.0);
-  c.gkAI.handReachMeters = clampRange(c.gkAI.handReachMeters, 0.55, 1.05);
+  c.gkAI.handReachMeters = clampRange(c.gkAI.handReachMeters, 0.60, 1.12);
 
   c.referee.foulStrictness = clampRange(c.referee.foulStrictness, 0.2, 1.0);
   c.referee.fairPlayRadius = clampRange(c.referee.fairPlayRadius, 2.5, 6.0);
@@ -290,9 +293,12 @@ export function clampConfig(cfg: BookGameConfig): BookGameConfig {
   c.physics.ballRestitution = clampRange(c.physics.ballRestitution, 0.45, 0.85);
   c.physics.postureAlignmentWeight = clampRange(c.physics.postureAlignmentWeight, 0.3, 1.0);
   c.physics.weakFootFactor = clampRange(c.physics.weakFootFactor, 0.6, 0.95);
-  c.physics.lightShotSpeed = clampRange(c.physics.lightShotSpeed, 10, 17);
-  c.physics.mediumShotSpeed = clampRange(c.physics.mediumShotSpeed, 16, 23);
-  c.physics.highShotSpeed = clampRange(c.physics.highShotSpeed, 22, 32);
+  c.physics.lightShotSpeed = clampRange(c.physics.lightShotSpeed, 9.5, 16.5);
+  c.physics.mediumShotSpeed = clampRange(c.physics.mediumShotSpeed, 15.5, 22.5);
+  c.physics.highShotSpeed = clampRange(c.physics.highShotSpeed, 21.5, 31.0);
+  c.physics.lightPassSpeed = clampRange(c.physics.lightPassSpeed, 5.0, 11.0);
+  c.physics.mediumPassSpeed = clampRange(c.physics.mediumPassSpeed, 10.0, 17.5);
+  c.physics.highPassSpeed = clampRange(c.physics.highPassSpeed, 15.0, 24.5);
   return c;
 }
 
@@ -307,26 +313,31 @@ export function migrateSave(raw: unknown): BookGameConfig {
     upgradedReferee.matchDurationSec = DEFAULT_BOOKGAME_CONFIG.referee.matchDurationSec;
   }
   const upgradedGK = { ...DEFAULT_BOOKGAME_CONFIG.gkAI, ...(obj.gkAI || {}) };
-  if (prevVersion < 3) {
-    if (obj.gkAI?.handReachMeters === 0.82) {
-      upgradedGK.handReachMeters = DEFAULT_BOOKGAME_CONFIG.gkAI.handReachMeters;
-    }
-    if (obj.gkAI?.angleNarrowStrength === 0.85) {
-      upgradedGK.angleNarrowStrength = DEFAULT_BOOKGAME_CONFIG.gkAI.angleNarrowStrength;
-    }
-    if (obj.gkAI?.parryPowerThreshold === 16.5) {
-      upgradedGK.parryPowerThreshold = DEFAULT_BOOKGAME_CONFIG.gkAI.parryPowerThreshold;
-    }
-    if (obj.gkAI?.rush1v1TriggerDist === 9.5) {
-      upgradedGK.rush1v1TriggerDist = DEFAULT_BOOKGAME_CONFIG.gkAI.rush1v1TriggerDist;
-    }
+  if (obj.gkAI?.handReachMeters === 0.82 || obj.gkAI?.handReachMeters === 0.74) {
+    upgradedGK.handReachMeters = DEFAULT_BOOKGAME_CONFIG.gkAI.handReachMeters;
   }
+  if (obj.gkAI?.angleNarrowStrength === 0.85 || obj.gkAI?.angleNarrowStrength === 0.78) {
+    upgradedGK.angleNarrowStrength = DEFAULT_BOOKGAME_CONFIG.gkAI.angleNarrowStrength;
+  }
+  if (obj.gkAI?.parryPowerThreshold === 16.5 || obj.gkAI?.parryPowerThreshold === 15.5) {
+    upgradedGK.parryPowerThreshold = DEFAULT_BOOKGAME_CONFIG.gkAI.parryPowerThreshold;
+  }
+  if (obj.gkAI?.rush1v1TriggerDist === 9.5 || obj.gkAI?.rush1v1TriggerDist === 9.2) {
+    upgradedGK.rush1v1TriggerDist = DEFAULT_BOOKGAME_CONFIG.gkAI.rush1v1TriggerDist;
+  }
+  if (obj.gkAI?.baitOpenBias === 0.14) {
+    upgradedGK.baitOpenBias = DEFAULT_BOOKGAME_CONFIG.gkAI.baitOpenBias;
+  }
+  const upgradedPhysics = { ...DEFAULT_BOOKGAME_CONFIG.physics, ...(obj.physics || {}) };
+  if (obj.physics?.lightShotSpeed === 13.5) upgradedPhysics.lightShotSpeed = DEFAULT_BOOKGAME_CONFIG.physics.lightShotSpeed;
+  if (obj.physics?.mediumShotSpeed === 19.5) upgradedPhysics.mediumShotSpeed = DEFAULT_BOOKGAME_CONFIG.physics.mediumShotSpeed;
+  if (obj.physics?.highShotSpeed === 26.5) upgradedPhysics.highShotSpeed = DEFAULT_BOOKGAME_CONFIG.physics.highShotSpeed;
   return clampConfig({
     saveVersion: CURRENT_SAVE_VERSION,
     outfieldAI: { ...DEFAULT_BOOKGAME_CONFIG.outfieldAI, ...(obj.outfieldAI || {}) },
     gkAI: upgradedGK,
     referee: upgradedReferee,
-    physics: { ...DEFAULT_BOOKGAME_CONFIG.physics, ...(obj.physics || {}) },
+    physics: upgradedPhysics,
   });
 }
 
@@ -1210,27 +1221,27 @@ export const BOOKGAME_DOCUMENTATION: BookGameSectionDoc[] = [
   {
     id: 'gk',
     title: '2. Hành Vi Thủ Môn (2 AI GK)',
-    subtitle: 'Phản xạ cân bằng (-10%), nhảy đẩy bóng bổng, ném tay tối đa nửa sân & phát chân vượt tuyến',
+    subtitle: 'Khép góc kín biên, cản bằng chân, bắt bóng chuyền về trong vòng cấm & điều phối CB/MF theo cánh',
     rules: [
       {
         code: 'GK-01',
-        title: 'Bay người Trái / Phải & Bật Nhảy Đẩy Bóng Bổng (gkJumpParry)',
-        detail: '2 bộ animation bay người Trái/Phải riêng biệt và bật nhảy đẩy bóng cao (gkJumpParry). Phản xạ & dự đoán GK được tinh chỉnh giảm nhẹ 10% để các cú sút hiểm hóc, cứa lòng và đánh đầu có cơ hội thành bàn chân thực hơn.',
+        title: 'Ưu Tiên Đứng Chắn · Chỉ Bay Góc Xa/Xoáy/Góc A · Lăn Xả & Cản Chân',
+        detail: 'Bóng thẳng trong tầm đứng không bay người lãng phí; chỉ bay khi bóng xoáy hiểm, góc xa hoặc góc chữ A (bay xéo lên góc cao). Bổ sung lăn xả sệt (duỗi thẳng hai tay, cong thân ôm bóng), cản phá bằng chân (gkLegSave) hợp lệ, cùng nhịp hồi chiêu thực tế chống spam bay người.',
       },
       {
         code: 'GK-02',
-        title: 'Phân Tách Bắt Bóng Thấp/TB & Đẩy Bóng Cao Quá Tầm',
-        detail: 'GK di chuyển mượt trong vạch cấm và chỉ dùng tay trong vạch GK. Bóng thấp/tầm ngực tốc độ vừa-chậm trong tầm với được bắt gọn; bóng bay cao (>1.42m) hoặc quá mạnh chỉ có thể nhảy đẩy/hất ra ngoài chứ không bắt dính.',
+        title: 'Bắt Bóng Theo Vùng · Ôm Bóng Chuyền Về Trong Vạch · Ngoài Vạch Dùng Chân',
+        detail: 'Trong vùng ngực bắt ôm gọn; lệch trái/phải đẩy ra biên; tầm đầu hoặc góc A đẩy qua xà. Trong vòng cấm GK được bắt mọi đường chuyền về kể cả của đồng đội; ngoài vòng cấm bắt buộc xử lý bằng chân. Khi GK đang ôm bóng không cầu thủ nào được phép tranh cướp hay sút.',
       },
       {
         code: 'GK-03',
-        title: 'Chỉ gọi CB chắn lưới khi GK bị trớ & MF kèm giữa sân',
-        detail: 'Khi GK kịp về vị trí, CB tự do áp sát đối mặt FW chắn góc sút; chỉ khi GK ngã, bị trớ hoặc không về kịp khung thành, GK mới ra lệnh CB lùi chắn vạch vôi, đồng thời chỉ định MF kèm người giữa sân.',
+        title: 'Khép Góc Kín · Lệnh Kèm Chéo Cánh CB/MF · Đọc Tình Huống Chuyền Về 1v1/2v1',
+        detail: 'Chủ động dâng đón bóng chuyền về rút ngắn thời gian; gặp 2 đối thủ thì giữ khoảng cách cản phá, gặp 1 đối thủ thì lăn xả ôm bóng nếu trong tầm hoặc áp sát chặn lối sút & đoán hướng 1v1. Ở góc biên hẹp GK khóa chặt cột gần; khi nguy hiểm chia cánh, GK giữ cánh bóng, cử CB kèm chặt mũi nhọn cánh trống và MF bám sát làm khó người cầm bóng.',
       },
       {
         code: 'GK-04',
-        title: 'Ném Tay Tối Đa Nửa Sân · Dùng Chân Chuyền Xa Vượt Tuyến',
-        detail: 'Sức mạnh ném tay của GK bị giới hạn chỉ tới tối đa đường giữa sân (không ném vượt nửa sân): đồng đội gần thoáng sẽ được ném sệt vào chân, đồng đội nửa sân nhà bị che sẽ được ném bổng vừa tầm qua đầu. Chỉ khi GK thả bóng xuống dùng chân phát (gkPunt) mới chuyền xa vượt qua nửa sân lên cho tiền đạo.',
+        title: 'Quan Sát Nhận Diện Trước Khi Chuyền · Ném Nửa Sân · Phát Chân Vượt Tuyến',
+        detail: 'Khi ôm bóng an toàn GK dừng quan sát nhận diện khoảng trống trước khi phát động thay vì chuyền vội. Ném tay tối đa nửa sân (sệt vào chân hoặc bổng qua đầu đồng đội bị che); phát chân (gkPunt) khi dâng ngoài vòng cấm hoặc vượt tuyến cho tiền đạo.',
       },
     ],
   },
@@ -1263,18 +1274,23 @@ export const BOOKGAME_DOCUMENTATION: BookGameSectionDoc[] = [
   },
   {
     id: 'physics',
-    title: '4. Vật Lý Bóng & Thanh Lực Sút AI',
-    subtitle: '3 mức lực sút AI + quán tính + độ nảy + chân thuận',
+    title: '4. Vật Lý Bóng, Thanh Lực Sút & Lực Chuyền Riêng Biệt',
+    subtitle: '3 mức lực Sút & Chuyền riêng + quy luật Lực tỷ lệ nghịch Độ chính xác + tư thế',
     rules: [
       {
         code: 'PHY-01',
-        title: '3 Mức Thanh Lực Sút AI',
-        detail: 'Nhẹ (15–38%): Rất chính xác, tốc độ thấp. Trung bình (39–70%): Cân bằng lực & chuẩn xác, GK có thể bắt dính nếu dưới ngưỡng đẩy bóng. Cao (>70–100%): Uy lực cực mạnh, độ chính xác giảm nhưng dễ vượt tầm với hoặc ép GK hất bóng.',
+        title: '3 Mức Lực Sút & Lực Chuyền Riêng Biệt (10 cầu thủ cả hai đội)',
+        detail: 'Nhẹ: Banh đi chậm nhẹ, độ chính xác cao nhất (~88–96%). Trung bình (TB): Tốc độ cân bằng vừa phải, độ chính xác cao (~75–88%). Cao: Banh bay nhanh mạnh tối đa nhưng độ chính xác thấp (~32–56%), dễ lệch cột hoặc vọt xà. Thanh Lực Chuyền và Thanh Lực Sút hiển thị tách biệt trên HUD.',
       },
       {
         code: 'PHY-02',
         title: 'Tư thế & Chân thuận',
-        detail: 'Cầu thủ có chân thuận riêng (Trái/Phải). Đúng tư thế hướng về khung thành và sút bằng chân thuận cho lực 100%; trái tư thế hoặc chân nghịch lực giảm theo Weak Foot Factor.',
+        detail: 'Cầu thủ có chân thuận riêng (Trái/Phải). Đúng tư thế hướng về mục tiêu và đá bằng chân thuận giữ nguyên tốc độ và chuẩn xác cao; trái tư thế hoặc chân nghịch giảm lực theo Weak Foot Factor và tăng độ lệch.',
+      },
+      {
+        code: 'PHY-03',
+        title: 'Tách Nhận Diện Góc Sút khỏi Phản Xạ Thủ Môn',
+        detail: 'Hệ thống sút chỉ đánh giá góc mở khung thành và vị trí đứng của GK (tuyệt đối không đọc animation bay người hay đoán hướng cứu thua của GK để ép góc). Bàn thắng phụ thuộc vào góc sút, lực sút vs độ chính xác và phản xạ bay người thực tế của GK.',
       },
     ],
   },

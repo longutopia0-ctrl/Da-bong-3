@@ -287,12 +287,24 @@ export function createPlayerRig(opts: {
     forearm.castShadow = true;
     elbow.add(forearm);
 
-    const hand = new THREE.Mesh(
-      new THREE.BoxGeometry(isGK ? 0.1 : 0.07, isGK ? 0.12 : 0.09, isGK ? 0.11 : 0.07),
-      isGK ? gloveMat : skinMat
-    );
-    hand.position.set(0, -0.26, 0.01);
-    elbow.add(hand);
+    if (isGK) {
+      const gloveCuff = new THREE.Mesh(new THREE.BoxGeometry(0.105, 0.045, 0.105), jerseyMat);
+      gloveCuff.position.set(0, -0.21, 0);
+      elbow.add(gloveCuff);
+
+      const hand = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.115, 0.115), gloveMat);
+      hand.position.set(0, -0.27, 0.012);
+      hand.castShadow = true;
+      elbow.add(hand);
+
+      const thumbGuard = new THREE.Mesh(new THREE.BoxGeometry(0.04, 0.055, 0.055), gloveMat);
+      thumbGuard.position.set(side * -0.052, -0.26, 0.048);
+      elbow.add(thumbGuard);
+    } else {
+      const hand = new THREE.Mesh(new THREE.BoxGeometry(0.07, 0.09, 0.07), skinMat);
+      hand.position.set(0, -0.26, 0.01);
+      elbow.add(hand);
+    }
 
     return { shoulder, elbow };
   };
@@ -410,6 +422,8 @@ export function updatePlayerRigAnimation(
     entity.animState === 'slide' ||
     entity.animState.startsWith('gkDive') ||
     entity.animState === 'gkJumpParry' ||
+    entity.animState === 'gkLegSave' ||
+    entity.animState === 'gkFall' ||
     entity.animState === 'gkThrow' ||
     entity.animState === 'gkPunt';
 
@@ -471,21 +485,25 @@ export function updatePlayerRigAnimation(
       break;
     }
     case 'gkReady': {
-      // Crouch ready stance — drop pelvis slightly so bent knees keep boots flush on turf!
-      bodyPosY = baseY - 0.08 + Math.abs(Math.sin(t * 3.6)) * 0.018;
-      torsoX = 0.24;
-      lHipX = -0.32;
-      rHipX = -0.32;
-      lHipZ = 0.16;
-      rHipZ = -0.16;
-      lKneeX = 0.56;
-      rKneeX = 0.56;
-      lShoX = -0.55;
-      rShoX = -0.55;
-      lShoZ = 0.42;
-      rShoZ = -0.42;
-      lElbX = -0.85;
-      rElbX = -0.85;
+      // Dynamic athletic split-step crouch ready stance with live glove poise
+      const microBounce = Math.abs(Math.sin(t * 4.2)) * 0.016;
+      const sway = Math.sin(t * 2.1) * 0.045;
+      bodyPosY = baseY - 0.10 + microBounce;
+      torsoX = 0.28;
+      torsoY = sway;
+      headX = -0.18;
+      lHipX = -0.36;
+      rHipX = -0.36;
+      lHipZ = 0.19;
+      rHipZ = -0.19;
+      lKneeX = 0.62;
+      rKneeX = 0.62;
+      lShoX = -0.64;
+      rShoX = -0.64;
+      lShoZ = 0.46;
+      rShoZ = -0.46;
+      lElbX = -0.92 + Math.sin(t * 4.2) * 0.05;
+      rElbX = -0.92 + Math.sin(t * 4.2) * 0.05;
       break;
     }
     case 'run':
@@ -653,109 +671,226 @@ export function updatePlayerRigAnimation(
       break;
     }
     case 'gkSpread1v1': {
-      bodyPosY = Math.max(0, baseY - 0.12);
-      torsoX = 0.24;
-      lHipZ = 0.38;
-      rHipZ = -0.38;
-      lKneeX = 0.58;
-      rKneeX = 0.58;
-      lShoZ = 1.25;
-      rShoZ = -1.25;
-      lElbX = -0.18;
-      rElbX = -0.18;
+      // Futsal K-block smother stance: one dropped inside knee + wide extended trail leg + fanned gloves
+      bodyPosY = Math.max(0.02, baseY - 0.18);
+      torsoX = 0.26;
+      torsoZ = 0.08;
+      headX = -0.22;
+      lHipX = -0.28;
+      lHipZ = 0.36;
+      lKneeX = 0.92;
+      rHipX = -0.12;
+      rHipZ = -0.64;
+      rKneeX = 0.22;
+      lShoZ = 1.18;
+      rShoZ = -1.18;
+      lShoX = -0.45;
+      rShoX = -0.45;
+      lElbX = -0.28;
+      rElbX = -0.28;
+      break;
+    }
+    case 'gkLegSave': {
+      // Quick low split-leg reaction block: drop hips low & sweep blocking leg + balanced arms
+      const kickSign = entity.activeFoot === 'left' ? 1 : -1;
+      const snap = Math.sin(Math.min(1, p * 1.35) * (Math.PI * 0.5));
+      bodyPosY = Math.max(0.04, baseY - 0.16 * snap);
+      torsoX = 0.20 * snap;
+      torsoZ = -0.24 * kickSign * snap;
+      headX = -0.18 * snap;
+      if (kickSign > 0) {
+        lHipX = -0.22 * snap;
+        lHipZ = 0.98 * snap;
+        lKneeX = 0.06;
+        rHipX = -0.14 * snap;
+        rHipZ = -0.34 * snap;
+        rKneeX = 0.72 * snap;
+      } else {
+        rHipX = -0.22 * snap;
+        rHipZ = -0.98 * snap;
+        rKneeX = 0.06;
+        lHipX = -0.14 * snap;
+        lHipZ = 0.34 * snap;
+        lKneeX = 0.72 * snap;
+      }
+      lShoZ = 1.05 * snap;
+      rShoZ = -1.05 * snap;
+      lShoX = -0.45 * snap;
+      rShoX = -0.45 * snap;
+      lElbX = -0.24;
+      rElbX = -0.24;
       break;
     }
     case 'gkDiveLeftLow':
     case 'gkDiveLeftHigh': {
-      // 0..0.33: explosive horizontal leap & reach; 0.33..0.78: prone turf slide/lie; 0.78..1.0: push-up stand-up (~0.60s recovery)
+      // Differentiate low horizontal turf smother/dive ("lăn xả banh sệt, hai tay hai chân thẳng") vs diagonal Top-A leap ("bay xéo lên góc cao")
       const isHigh = entity.animState === 'gkDiveLeftHigh';
-      const airLift = p < 0.33 ? Math.sin((p / 0.33) * Math.PI) : 0;
-      const lieFactor =
-        p < 0.28 ? Math.sin((p / 0.28) * (Math.PI * 0.5)) : p < 0.78 ? 1.0 : 1 - (p - 0.78) / 0.22;
-      const standPush = p >= 0.78 ? Math.sin(((p - 0.78) / 0.22) * Math.PI) : 0;
-      bodyRotZ = -1.32 * lieFactor;
+      const pushPhase = Math.min(1, p / 0.11);
+      const flightAlpha =
+        p < 0.11
+          ? pushPhase * 0.52
+          : p < 0.44
+            ? 0.52 + 0.48 * Math.sin(((p - 0.11) / 0.33) * (Math.PI * 0.5))
+            : p < 0.70
+              ? 1.0
+              : Math.max(0, 1 - (p - 0.70) / 0.30);
+      const airLift = p < 0.44 ? Math.sin((p / 0.44) * Math.PI) : 0;
+      const slideRecoil = p >= 0.44 && p < 0.70 ? Math.sin(((p - 0.44) / 0.26) * Math.PI) : 0;
+      const standPush = p >= 0.70 ? Math.sin(((p - 0.70) / 0.30) * Math.PI) : 0;
+
+      // High dive launches diagonally (~55° upward toward Top-A); Low dive snaps fast & flat horizontal along turf
+      bodyRotZ = (isHigh ? -0.98 : -1.50) * flightAlpha;
+      bodyRotX = (isHigh ? -0.14 : 0.12) * (p < 0.44 ? airLift : 0);
       bodyPosY = isHigh
-        ? Math.max(0.16, 0.96 * airLift + baseY * 0.42 + 0.16 * (1 - airLift))
-        : Math.max(0.14, 0.22 * airLift + 0.14 * lieFactor);
-      torsoX = 0.16 * lieFactor + 0.32 * standPush;
-      torsoZ = -0.14 * lieFactor;
-      headZ = 0.58 * lieFactor;
-      headX = -0.22 * lieFactor;
-      headY = 0.34 * lieFactor;
-      lShoX = -2.35 * lieFactor - 0.45 * standPush;
-      rShoX = -2.0 * lieFactor - 0.45 * standPush;
-      lShoZ = 0.34 * lieFactor;
-      rShoZ = 0.16 * lieFactor;
-      lElbX = standPush > 0.1 ? -0.35 : -0.06;
-      rElbX = standPush > 0.1 ? -0.35 : -0.06;
-      lHipZ = 0.16 * lieFactor;
-      rHipZ = 0.06 * lieFactor;
-      lKneeX = 0.28 + 0.38 * standPush;
-      rKneeX = 0.28 + 0.38 * standPush;
+        ? Math.max(0.20, 1.04 * airLift + baseY * 0.42 + 0.18 * (1 - airLift) + 0.04 * slideRecoil)
+        : Math.max(0.14, 0.14 * airLift + 0.14 * flightAlpha + 0.04 * slideRecoil);
+      torsoX = (isHigh ? -0.14 : 0.24) * flightAlpha + 0.38 * standPush + 0.10 * slideRecoil;
+      torsoZ = (isHigh ? -0.12 : -0.18) * flightAlpha;
+      torsoY = (isHigh ? 0.16 : 0.26) * flightAlpha;
+      headZ = 0.48 * flightAlpha;
+      headX = -0.26 * flightAlpha;
+      headY = 0.30 * flightAlpha;
+
+      // Straight outstretched double arms during dive flight ("dơ thẳng hai tay") -> push-up tuck at recovery
+      lShoX = (isHigh ? -3.02 : -3.06) * flightAlpha - 0.45 * standPush;
+      rShoX = (isHigh ? -2.74 : -3.02) * flightAlpha - 0.90 * standPush;
+      lShoZ = (isHigh ? 0.30 : 0.14) * flightAlpha + 0.22 * standPush;
+      rShoZ = (isHigh ? 0.12 : -0.10) * flightAlpha - 0.32 * standPush;
+      lElbX = standPush > 0.1 ? -0.45 : slideRecoil > 0.1 ? -0.24 : -0.04;
+      rElbX = standPush > 0.1 ? -0.66 : slideRecoil > 0.1 ? -0.28 : -0.04;
+
+      // Low smother keeps legs extended straight & slightly curved; high leap slightly drives trailing knee
+      lHipX = (isHigh ? -0.18 : 0.06) * flightAlpha - 0.22 * standPush;
+      rHipX = (isHigh ? 0.10 * (1 - pushPhase) : 0.08 * flightAlpha) - 0.72 * standPush;
+      lHipZ = (isHigh ? 0.28 : 0.12) * flightAlpha;
+      rHipZ = (isHigh ? 0.06 : -0.06) * flightAlpha;
+      lKneeX = (isHigh ? (p < 0.44 ? 0.38 : 0.54) : p < 0.44 ? 0.08 : 0.24) + 0.48 * standPush;
+      rKneeX = (isHigh ? (p < 0.44 ? 0.22 : 0.48) : p < 0.44 ? 0.06 : 0.22) + 0.88 * standPush;
       break;
     }
     case 'gkDiveRightLow':
     case 'gkDiveRightHigh': {
-      // 0..0.33: explosive horizontal leap & reach; 0.33..0.78: prone turf slide/lie; 0.78..1.0: push-up stand-up (~0.60s recovery)
+      // Exact mirror of diagonal Top-A high dive vs flat low turf dive
       const isHigh = entity.animState === 'gkDiveRightHigh';
-      const airLift = p < 0.33 ? Math.sin((p / 0.33) * Math.PI) : 0;
-      const lieFactor =
-        p < 0.28 ? Math.sin((p / 0.28) * (Math.PI * 0.5)) : p < 0.78 ? 1.0 : 1 - (p - 0.78) / 0.22;
-      const standPush = p >= 0.78 ? Math.sin(((p - 0.78) / 0.22) * Math.PI) : 0;
-      bodyRotZ = 1.32 * lieFactor;
+      const pushPhase = Math.min(1, p / 0.11);
+      const flightAlpha =
+        p < 0.11
+          ? pushPhase * 0.52
+          : p < 0.44
+            ? 0.52 + 0.48 * Math.sin(((p - 0.11) / 0.33) * (Math.PI * 0.5))
+            : p < 0.70
+              ? 1.0
+              : Math.max(0, 1 - (p - 0.70) / 0.30);
+      const airLift = p < 0.44 ? Math.sin((p / 0.44) * Math.PI) : 0;
+      const slideRecoil = p >= 0.44 && p < 0.70 ? Math.sin(((p - 0.44) / 0.26) * Math.PI) : 0;
+      const standPush = p >= 0.70 ? Math.sin(((p - 0.70) / 0.30) * Math.PI) : 0;
+
+      bodyRotZ = (isHigh ? 0.98 : 1.50) * flightAlpha;
+      bodyRotX = (isHigh ? -0.14 : 0.12) * (p < 0.44 ? airLift : 0);
       bodyPosY = isHigh
-        ? Math.max(0.16, 0.96 * airLift + baseY * 0.42 + 0.16 * (1 - airLift))
-        : Math.max(0.14, 0.22 * airLift + 0.14 * lieFactor);
-      torsoX = 0.16 * lieFactor + 0.32 * standPush;
-      torsoZ = 0.14 * lieFactor;
-      headZ = -0.58 * lieFactor;
-      headX = -0.22 * lieFactor;
-      headY = -0.34 * lieFactor;
-      rShoX = -2.35 * lieFactor - 0.45 * standPush;
-      lShoX = -2.0 * lieFactor - 0.45 * standPush;
-      rShoZ = -0.34 * lieFactor;
-      lShoZ = -0.16 * lieFactor;
-      lElbX = standPush > 0.1 ? -0.35 : -0.06;
-      rElbX = standPush > 0.1 ? -0.35 : -0.06;
-      rHipZ = -0.16 * lieFactor;
-      lHipZ = -0.06 * lieFactor;
-      lKneeX = 0.28 + 0.38 * standPush;
-      rKneeX = 0.28 + 0.38 * standPush;
+        ? Math.max(0.20, 1.04 * airLift + baseY * 0.42 + 0.18 * (1 - airLift) + 0.04 * slideRecoil)
+        : Math.max(0.14, 0.14 * airLift + 0.14 * flightAlpha + 0.04 * slideRecoil);
+      torsoX = (isHigh ? -0.14 : 0.24) * flightAlpha + 0.38 * standPush + 0.10 * slideRecoil;
+      torsoZ = (isHigh ? 0.12 : 0.18) * flightAlpha;
+      torsoY = (isHigh ? -0.16 : -0.26) * flightAlpha;
+      headZ = -0.48 * flightAlpha;
+      headX = -0.26 * flightAlpha;
+      headY = -0.30 * flightAlpha;
+
+      rShoX = (isHigh ? -3.02 : -3.06) * flightAlpha - 0.45 * standPush;
+      lShoX = (isHigh ? -2.74 : -3.02) * flightAlpha - 0.90 * standPush;
+      rShoZ = (isHigh ? -0.30 : -0.14) * flightAlpha - 0.22 * standPush;
+      lShoZ = (isHigh ? -0.12 : 0.10) * flightAlpha + 0.32 * standPush;
+      lElbX = standPush > 0.1 ? -0.66 : slideRecoil > 0.1 ? -0.28 : -0.04;
+      rElbX = standPush > 0.1 ? -0.45 : slideRecoil > 0.1 ? -0.24 : -0.04;
+
+      rHipX = (isHigh ? -0.18 : 0.06) * flightAlpha - 0.22 * standPush;
+      lHipX = (isHigh ? 0.10 * (1 - pushPhase) : 0.08 * flightAlpha) - 0.72 * standPush;
+      rHipZ = (isHigh ? -0.28 : -0.12) * flightAlpha;
+      lHipZ = (isHigh ? -0.06 : 0.06) * flightAlpha;
+      rKneeX = (isHigh ? (p < 0.44 ? 0.38 : 0.54) : p < 0.44 ? 0.08 : 0.24) + 0.48 * standPush;
+      lKneeX = (isHigh ? (p < 0.44 ? 0.22 : 0.48) : p < 0.44 ? 0.06 : 0.22) + 0.88 * standPush;
       break;
     }
     case 'gkJumpParry': {
-      // Athletic vertical leap extending both gloves high upward to push/tip high shots away
-      const leap = Math.sin(Math.min(1, p) * Math.PI);
-      bodyPosY = baseY + 0.28 * leap;
-      torsoX = -0.18 * leap;
-      headX = -0.32 * leap; // Eyes angled upward tracking high ball
-      lHipX = -0.28 * leap;
-      rHipX = -0.18 * leap;
-      lKneeX = 0.45 * leap;
-      rKneeX = 0.36 * leap;
-      lShoX = -2.72 * leap - 0.35 * (1 - leap);
-      rShoX = -2.72 * leap - 0.35 * (1 - leap);
-      lShoZ = 0.22;
-      rShoZ = -0.22;
-      lElbX = -0.12;
-      rElbX = -0.12;
+      // Quick dip load (0..0.16) -> arched fingertip tip-over leap (0.16..0.68) -> squat absorb (0.68..1.0)
+      const dip = p < 0.16 ? Math.sin((p / 0.16) * Math.PI) : 0;
+      const leap = p >= 0.16 && p <= 0.68 ? Math.sin(((p - 0.16) / 0.52) * Math.PI) : 0;
+      const landAbsorb = p > 0.68 ? Math.sin(((p - 0.68) / 0.32) * Math.PI) : 0;
+      bodyPosY = Math.max(0.02, baseY - 0.10 * dip + 0.38 * leap - 0.11 * landAbsorb);
+      torsoX = 0.18 * dip - 0.32 * leap + 0.24 * landAbsorb;
+      torsoY = 0.16 * leap;
+      headX = -0.52 * leap;
+      lHipX = -0.36 * dip - 0.45 * leap - 0.30 * landAbsorb;
+      rHipX = -0.36 * dip - 0.16 * leap - 0.30 * landAbsorb;
+      lKneeX = 0.58 * dip + 0.78 * leap + 0.68 * landAbsorb;
+      rKneeX = 0.58 * dip + 0.32 * leap + 0.68 * landAbsorb;
+      lShoX = -3.06 * leap - 0.45 * (1 - leap);
+      rShoX = -2.55 * leap - 0.45 * (1 - leap);
+      lShoZ = 0.16 + 0.18 * (1 - leap);
+      rShoZ = -0.24 - 0.18 * (1 - leap);
+      lElbX = -0.06 - 0.45 * dip;
+      rElbX = -0.24 - 0.45 * dip;
+      break;
+    }
+    case 'gkFall': {
+      // Post-save turf fall after retreating overhead leap -> impact roll + late sit-up recovery
+      const st = Math.min(0.65, entity.stumbleTimer);
+      const settle = Math.min(1, (0.65 - st) / 0.20);
+      const recovery = st < 0.22 ? 1 - st / 0.22 : 0;
+      const fallEase = Math.sin(Math.max(0.25, settle) * (Math.PI * 0.5)) * (1 - recovery * 0.55);
+      bodyPosY = Math.max(0.18, baseY * 0.42 + 0.19 + 0.08 * recovery);
+      bodyRotX = 1.24 * fallEase;
+      bodyRotZ = 0.32 * fallEase;
+      torsoX = 0.16 + 0.28 * recovery;
+      headX = -0.42;
+      lHipX = -0.66 - 0.20 * recovery;
+      rHipX = -0.48 - 0.15 * recovery;
+      lKneeX = 0.92;
+      rKneeX = 0.72;
+      lShoX = -0.55 - 0.35 * recovery;
+      rShoX = -0.72 - 0.35 * recovery;
+      lShoZ = 0.78 * (1 - 0.35 * recovery);
+      rShoZ = -0.65 * (1 - 0.35 * recovery);
+      lElbX = -0.62;
+      rElbX = -0.58;
       break;
     }
     case 'gkThrow': {
-      const arc = p < 0.45 ? -2.4 : 0.4;
-      rShoX = arc;
-      rElbX = -0.15;
-      lShoX = -0.4;
-      torsoX = p < 0.45 ? -0.15 : 0.25;
+      // 3-stage sling/overarm throw: coil wind-up (0..0.38) -> whip release (0.38..0.68) -> follow-through
+      const wind = p < 0.38 ? p / 0.38 : 1;
+      const release = p >= 0.38 ? Math.min(1, (p - 0.38) / 0.30) : 0;
+      const settle = p > 0.68 ? (p - 0.68) / 0.32 : 0;
+      bodyPosY = baseY - 0.05 * Math.sin(p * Math.PI);
+      torsoY = p < 0.38 ? -0.48 * wind : -0.48 + 0.90 * release - 0.32 * settle;
+      torsoX = p < 0.38 ? -0.18 * wind : -0.18 + 0.50 * release - 0.20 * settle;
+      rShoX = p < 0.38 ? -0.5 - 2.05 * wind : -2.55 + 3.10 * release - 0.45 * settle;
+      rElbX = p < 0.38 ? -0.42 : -0.12;
+      lShoX = p < 0.38 ? -0.95 * wind : -0.95 + 0.75 * release;
+      lShoZ = 0.28;
+      lHipX = -0.38 * Math.sin(p * Math.PI);
+      rHipX = 0.28 * Math.sin(p * Math.PI);
+      lKneeX = 0.38 * Math.sin(p * Math.PI);
+      rKneeX = 0.24;
       break;
     }
     case 'gkPunt': {
-      const kick = p < 0.4 ? 0.7 : -1.45;
-      rHipX = kick;
-      rKneeX = 0.15;
-      lShoX = -0.6;
-      rShoX = 0.45;
-      torsoX = -0.18;
+      // Drop-kick punt: cock & ball drop (0..0.36) -> whip follow-through (0.36..0.72) -> land settle
+      const cock = p < 0.36 ? p / 0.36 : 1;
+      const strike = p >= 0.36 ? Math.min(1, (p - 0.36) / 0.36) : 0;
+      const settle = p > 0.72 ? (p - 0.72) / 0.28 : 0;
+      bodyPosY = baseY - 0.04;
+      rHipX = p < 0.36 ? 0.78 * cock : 0.78 - 2.40 * strike + 1.25 * settle;
+      rKneeX = p < 0.36 ? 0.85 * cock : 0.12;
+      lHipX = -0.22;
+      lKneeX = 0.34;
+      torsoX = p < 0.36 ? -0.12 : -0.24 + 0.16 * settle;
+      torsoY = p < 0.36 ? 0.16 * cock : 0.16 - 0.42 * strike + 0.20 * settle;
+      torsoZ = 0.18 * strike * (1 - settle);
+      lShoX = -0.82 + 0.35 * strike;
+      rShoX = -0.42 + 0.85 * strike;
+      lShoZ = 0.52;
+      rShoZ = -0.44;
       break;
     }
   }

@@ -3,6 +3,7 @@ import {
   BookGameConfig,
   LiveMatchSnapshot,
   MatchPhase,
+  PassTelemetry,
   PlayerEntity,
   PreferredFoot,
   RefereeState,
@@ -27,6 +28,7 @@ export interface RestoredMatchState {
   kickoffTeam: TeamId;
   lastGoalTeam: TeamId | null;
   lastShot: ShotTelemetry | null;
+  lastPass?: PassTelemetry | null;
   aiFocusSummary: string;
   rngState?: number;
   runtime?: LiveMatchSnapshot['runtime'];
@@ -157,6 +159,7 @@ export function buildLiveMatchSnapshot(state: {
   kickoffTeam: TeamId;
   lastGoalTeam: TeamId | null;
   lastShot: ShotTelemetry | null;
+  lastPass?: PassTelemetry | null;
   aiFocusSummary: string;
   ball: BallEntity;
   players: PlayerEntity[];
@@ -176,6 +179,7 @@ export function buildLiveMatchSnapshot(state: {
     kickoffTeam: state.kickoffTeam,
     lastGoalTeam: state.lastGoalTeam,
     lastShot: state.lastShot ? { ...state.lastShot } : null,
+    lastPass: state.lastPass ? { ...state.lastPass } : null,
     aiFocusSummary: state.aiFocusSummary,
     ball: { ...state.ball },
     players: state.players.map((p) => ({
@@ -382,6 +386,12 @@ export function validateAndRestoreSnapshot(
       ? {
           ...snapshot.lastShot,
           // Reset timestamp to a finite distant-past value so restored telemetry doesn't flash on reload
+          timestamp: -1_000_000_000,
+        }
+      : null,
+    lastPass: snapshot.lastPass
+      ? {
+          ...snapshot.lastPass,
           timestamp: -1_000_000_000,
         }
       : null,
