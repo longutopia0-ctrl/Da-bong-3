@@ -430,6 +430,10 @@ export interface LiveMatchSnapshot {
     tickCount: number;
     goalTurnState?: Record<string, { targetYaw: number; untilSec: number }>;
     giveAndGoState?: Record<string, { partnerId: string; targetX: number; targetZ: number; untilSec: number }>;
+    exhaustedIds?: string[];
+    sprintRampById?: Record<string, number>;
+    fastDribbleUntilById?: Record<string, number>;
+    prevDesiredDirById?: Record<string, { x: number; z: number }>;
     setPieceWaitCap?: number;
     throwInObsElapsed?: number;
     setPieceWhistleBlown?: boolean;

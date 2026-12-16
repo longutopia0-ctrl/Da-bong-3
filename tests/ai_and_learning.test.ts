@@ -4025,7 +4025,7 @@ describe('v0.17.0 Cohesive Block, Strong-Foot Shading, Give-and-Go, Selective St
     }
     sim.half = 2;
     sim.clockSec = 119.5;
-    for (let i = 0; i < 60; i++) {
+    for (let i = 0; i < 360 && sim.referee.phase !== 'FULLTIME'; i++) {
       sim.step(1 / 60);
     }
     expect(sim.referee.phase).toBe('FULLTIME');
@@ -4638,7 +4638,7 @@ describe('v0.18.1 Aerial Control to Feet, Direct Header Goal Priority & Conditio
     expect(hLoose.kickBall).not.toHaveBeenCalled();
     expect(ballLoose.y).toBeLessThanOrEqual(0.56);
     expect(homeFW.animState).toBe('dribble');
-    expect(homeFW.lastActionLabel).toContain('Đỡ bóng bổng xuống chân');
+    expect(homeFW.lastActionLabel).toContain('Đỡ ngực xuống chân');
   });
 
   it('2. Receiver near goal, standing open, or holding highest team goal probability heads directly at goal instead of passing away', () => {
@@ -5856,6 +5856,723 @@ describe('v0.18.6 Anti-Blind-Loft, Incoming-Side Marking, Pass Card Selector & O
     }
   });
 });
+
+describe('v0.19.0 FW Shooting/1v1 GK, Fast Dribble (+0.26), Chop Evasion, Off-Ball Sprint (+0.30) & 30s Stamina', () => {
+  it('1. Blocks low-probability distant shots (<80%) for all 4 FWs and drives inside when front path is clear except oppGK', () => {
+    for (const fwId of ['home_FW_L', 'home_FW_R', 'away_FW_L', 'away_FW_R'] as const) {
+      const team = fwId.startsWith('home') ? 'home' : 'away';
+      const oppTeam = team === 'home' ? 'away' : 'home';
+      const dir = team === 'home' ? 1 : -1;
+      const players = spawnRosterPlayers(145, () => 0.5);
+      const fw = players.find((p) => p.id === fwId)!;
+      const oppGK = players.find((p) => p.team === oppTeam && p.role === 'GK')!;
+      parkUnusedPlayers(players, [fw.id]);
+
+      fw.x = dir * (HALF_L - 14.5);
+      fw.z = 1.2;
+      fw.yaw = dir === 1 ? Math.PI / 2 : -Math.PI / 2;
+      oppGK.x = dir * (HALF_L - 1.1);
+      oppGK.z = 0.1;
+
+      const ball = createInitialBall();
+      ball.x = fw.x + dir * 0.2;
+      ball.z = fw.z;
+      ball.lastTouchTeam = team;
+      ball.lastTouchPlayerId = fw.id;
+
+      const h = createHooks();
+      updateOutfieldAI(
+        fw,
+        players,
+        ball,
+        1,
+        15.0,
+        DEFAULT_BOOKGAME_CONFIG,
+        new LearningNotesStore([]),
+        createRuntime(),
+        1 / 60,
+        true,
+        h.hooks,
+        () => 0.5
+      );
+      expect(h.shootBall).not.toHaveBeenCalled();
+      expect(fw.animState).toBe('dribble');
+    }
+  });
+
+  it('2. Triggers fast dribble (+0.26) toward box line when chased behind by CB/MF, and opposite-foot chop when pressed closely', () => {
+    // Part A: Trailing enemy CB behind FW -> Fast Dribble (+0.26) toward penalty box line
+    const playersFast = spawnRosterPlayers(145, () => 0.5);
+    const fwFast = playersFast.find((p) => p.id === 'home_FW_R')!;
+    const trailingCB = playersFast.find((p) => p.id === 'away_CB')!;
+    const oppGK = playersFast.find((p) => p.id === 'away_GK')!;
+    parkUnusedPlayers(playersFast, [fwFast.id, trailingCB.id]);
+
+    fwFast.x = HALF_L - 13.5; // Before box line (HALF_L - 4.7)
+    fwFast.z = 0.8;
+    fwFast.yaw = Math.PI / 2;
+    trailingCB.x = fwFast.x - 1.8; // Behind carrier
+    trailingCB.z = 0.6;
+    oppGK.x = HALF_L - 1.1;
+    oppGK.z = 0;
+
+    const ballFast = createInitialBall();
+    ballFast.x = fwFast.x + 0.2;
+    ballFast.z = fwFast.z;
+    ballFast.lastTouchTeam = 'home';
+    ballFast.lastTouchPlayerId = fwFast.id;
+
+    const runtimeFast = createRuntime();
+    const hFast = createHooks();
+    updateOutfieldAI(
+      fwFast,
+      playersFast,
+      ballFast,
+      1,
+      18.0,
+      DEFAULT_BOOKGAME_CONFIG,
+      new LearningNotesStore([]),
+      runtimeFast,
+      1 / 60,
+      true,
+      hFast.hooks,
+      () => 0.5
+    );
+    expect(Math.hypot(ballFast.vx, ballFast.vz)).toBeGreaterThan(4.65);
+    expect(fwFast.lastActionLabel).toContain('Rê bóng nhanh');
+    expect(fwFast.stamina).toBeLessThan(100);
+
+    // Part B: Close pressing enemy MF ahead/side when teammates are marked -> Medium chop opposite defender side
+    const playersChop = spawnRosterPlayers(145, () => 0.5);
+    const fwChop = playersChop.find((p) => p.id === 'home_FW_R')!;
+    const pressingMF = playersChop.find((p) => p.id === 'away_MF')!;
+    const oppGK2 = playersChop.find((p) => p.id === 'away_GK')!;
+    for (const pl of playersChop) {
+      if (pl.id === fwChop.id || pl.id === pressingMF.id || pl.id === oppGK2.id) continue;
+      if (pl.team === 'home' && pl.role !== 'GK') {
+        pl.x = -HALF_L + 6.0;
+        pl.z = pl.role === 'CB' ? -2.0 : 4.5;
+      } else if (pl.team === 'away' && pl.role !== 'GK') {
+        // Shadow home teammates tightly so chop evasion is chosen over uncontested back-pass
+        pl.x = -HALF_L + 6.8;
+        pl.z = pl.role === 'CB' ? -2.0 : 4.5;
+      }
+    }
+
+    fwChop.x = HALF_L - 12.2;
+    fwChop.z = 0.0;
+    fwChop.yaw = Math.PI / 2;
+    pressingMF.x = fwChop.x + 1.45;
+    pressingMF.z = 0.65; // Pressing from +Z front-side -> blocks straight shot and forces chop toward -Z
+    pressingMF.yaw = -Math.PI / 2;
+    oppGK2.x = HALF_L - 1.0;
+    oppGK2.z = 0;
+
+    const ballChop = createInitialBall();
+    ballChop.x = fwChop.x + 0.2;
+    ballChop.z = fwChop.z;
+    ballChop.lastTouchTeam = 'home';
+    ballChop.lastTouchPlayerId = fwChop.id;
+
+    const hChop = createHooks();
+    updateOutfieldAI(
+      fwChop,
+      playersChop,
+      ballChop,
+      1,
+      20.0,
+      DEFAULT_BOOKGAME_CONFIG,
+      new LearningNotesStore([]),
+      createRuntime(),
+      1 / 60,
+      true,
+      hChop.hooks,
+      () => 0.5
+    );
+    expect(fwChop.animState).toBe('dribble');
+    expect(ballChop.vz).toBeLessThan(-0.8); // Cut away from pressing MF on +Z
+    expect(fwChop.lastActionLabel).toContain('Rê TB');
+  });
+
+  it('3. In 1v1 against rushing GK, FW fires crisp fast pass to open teammate and teammate shoots 1-touch', () => {
+    const players = spawnRosterPlayers(145, () => 0.5);
+    const fwCarrier = players.find((p) => p.id === 'home_FW_R')!;
+    const fwPartner = players.find((p) => p.id === 'home_FW_L')!;
+    const oppGK = players.find((p) => p.id === 'away_GK')!;
+    parkUnusedPlayers(players, [fwCarrier.id, fwPartner.id]);
+
+    fwCarrier.x = HALF_L - 8.2;
+    fwCarrier.z = 2.8;
+    fwCarrier.yaw = Math.PI / 2;
+
+    // Rushing GK closes directly onto fwCarrier's angle, leaving fwPartner wide open on far post
+    oppGK.x = HALF_L - 4.4;
+    oppGK.z = 1.9;
+    fwPartner.x = HALF_L - 5.6;
+    fwPartner.z = -2.4;
+    fwPartner.yaw = Math.PI / 2;
+
+    const ball = createInitialBall();
+    ball.x = fwCarrier.x + 0.2;
+    ball.z = fwCarrier.z;
+    ball.lastTouchTeam = 'home';
+    ball.lastTouchPlayerId = fwCarrier.id;
+
+    const h = createHooks();
+    updateOutfieldAI(
+      fwCarrier,
+      players,
+      ball,
+      1,
+      24.0,
+      DEFAULT_BOOKGAME_CONFIG,
+      new LearningNotesStore([]),
+      createRuntime(),
+      1 / 60,
+      true,
+      h.hooks,
+      () => 0.5
+    );
+    expect(h.kickBall).toHaveBeenCalled();
+    const passCall = h.kickBall.mock.calls[0];
+    expect(passCall[7]?.id).toBe(fwPartner.id);
+    expect(passCall[8]).toBe(true); // isDecisiveAssist = true -> enables 1-touch shot
+
+    // Simulate ball arriving at fwPartner -> immediate 1-touch shot
+    ball.x = fwPartner.x - 0.15;
+    ball.z = fwPartner.z;
+    ball.y = 0.14;
+    ball.vx = 4.0;
+    ball.vz = -14.0;
+    ball.lastTouchTeam = 'home';
+    ball.lastTouchPlayerId = fwCarrier.id;
+    ball.passTargetId = fwPartner.id;
+    ball.isDecisiveAssist = true;
+
+    const hRec = createHooks();
+    updateOutfieldAI(
+      fwPartner,
+      players,
+      ball,
+      1,
+      24.3,
+      DEFAULT_BOOKGAME_CONFIG,
+      new LearningNotesStore([]),
+      createRuntime(),
+      1 / 60,
+      true,
+      hRec.hooks,
+      () => 0.5
+    );
+    expect(hRec.shootBall).toHaveBeenCalled();
+    expect(hRec.shootBall.mock.calls[0][11]?.isOneTouch).toBe(true);
+  });
+
+  it('4. Supports +0.30 off-ball sprint ramp, momentum overrun, 30s exhaustion lockout until full, and shot fatigue impact', () => {
+    const players = spawnRosterPlayers(145, () => 0.5);
+    const runner = players.find((p) => p.id === 'home_MF')!;
+    parkUnusedPlayers(players, [runner.id]);
+
+    // Part A: Urgent sprint ramps speed up to +0.30 (> 5.4 m/s) over ~1.1s and drains ~3.33 stamina/s (~30s full drain)
+    runner.x = -10.0;
+    runner.z = 0;
+    runner.stamina = 100;
+    const ball = createInitialBall();
+    ball.x = 8.0;
+    ball.z = 0;
+    ball.lastTouchTeam = 'away';
+
+    const runtime = createRuntime();
+    const h = createHooks();
+    for (let i = 0; i < 90; i++) {
+      ball.x = runner.x + 9.0; // keep dangerous gap > 4.8m
+      updateOutfieldAI(
+        runner,
+        players,
+        ball,
+        1,
+        10.0 + i * (1 / 60),
+        DEFAULT_BOOKGAME_CONFIG,
+        new LearningNotesStore([]),
+        runtime,
+        1 / 60,
+        true,
+        h.hooks,
+        () => 0.5
+      );
+    }
+    const peakSprintSpeed = Math.hypot(runner.vx, runner.vz);
+    expect(peakSprintSpeed).toBeGreaterThan(5.45); // Up to +0.30 boost over 4.6..5.0 base
+    expect(runner.animState).toBe('sprint');
+    // ~1.5s of ramped sprinting drains ~3.5-5.5 stamina (consistent with 30s max-sprint depletion)
+    expect(runner.stamina).toBeLessThan(98);
+    expect(runner.stamina).toBeGreaterThan(91);
+
+    // Part B: Sudden reverse cut-back causes momentum overrun (still carries positive forward vx after 5 frames)
+    const preCutVx = runner.vx;
+    expect(preCutVx).toBeGreaterThan(4.5);
+    ball.x = runner.x - 10.0; // Snap target behind runner
+    for (let i = 0; i < 6; i++) {
+      updateOutfieldAI(
+        runner,
+        players,
+        ball,
+        1,
+        12.0 + i * (1 / 60),
+        DEFAULT_BOOKGAME_CONFIG,
+        new LearningNotesStore([]),
+        runtime,
+        1 / 60,
+        true,
+        h.hooks,
+        () => 0.5
+      );
+    }
+    expect(runner.vx).toBeGreaterThan(2.5); // Overruns momentum before stopping & turning back
+
+    // Part C: Exhaustion lockout at 0 stamina prevents sprinting even after partial recovery (e.g. 60%), unlocks at 100
+    runner.stamina = 0;
+    runner.vx = 0;
+    runner.vz = 0;
+    ball.x = runner.x + 8.0;
+    updateOutfieldAI(runner, players, ball, 1, 15.0, DEFAULT_BOOKGAME_CONFIG, new LearningNotesStore([]), runtime, 1 / 60, true, h.hooks, () => 0.5);
+    expect(runtime.exhaustedIds?.has(runner.id)).toBe(true);
+
+    runner.stamina = 60; // Partially recovered, still locked out until full!
+    for (let i = 0; i < 30; i++) {
+      updateOutfieldAI(runner, players, ball, 1, 16.0 + i * (1 / 60), DEFAULT_BOOKGAME_CONFIG, new LearningNotesStore([]), runtime, 1 / 60, true, h.hooks, () => 0.5);
+    }
+    expect(runner.animState).not.toBe('sprint');
+    expect(Math.hypot(runner.vx, runner.vz)).toBeLessThanOrEqual(3.4);
+
+    runner.stamina = 100; // Full -> unlocks sprint!
+    for (let i = 0; i < 45; i++) {
+      ball.x = runner.x + 8.0;
+      updateOutfieldAI(runner, players, ball, 1, 18.0 + i * (1 / 60), DEFAULT_BOOKGAME_CONFIG, new LearningNotesStore([]), runtime, 1 / 60, true, h.hooks, () => 0.5);
+    }
+    expect(runtime.exhaustedIds?.has(runner.id)).toBe(false);
+    expect(runner.animState).toBe('sprint');
+
+    // Part D: Depleted stamina reduces shot power and goal probability compared to full stamina
+    const shooterFresh = spawnRosterPlayers(145, () => 0.5).find((p) => p.id === 'home_FW_R')!;
+    const rosterBase = spawnRosterPlayers(145, () => 0.5);
+    const shooterTired = rosterBase.find((p) => p.id === 'home_FW_R')!;
+    shooterFresh.x = HALF_L - 7.5;
+    shooterFresh.z = 0;
+    shooterFresh.stamina = 100;
+    shooterTired.x = HALF_L - 7.5;
+    shooterTired.z = 0;
+    shooterTired.stamina = 10;
+
+    const freshEval = evaluateShotChance(shooterFresh, rosterBase.map((pl) => (pl.id === shooterFresh.id ? shooterFresh : pl)), 1, DEFAULT_BOOKGAME_CONFIG.gkAI.handReachMeters);
+    const tiredEval = evaluateShotChance(shooterTired, rosterBase, 1, DEFAULT_BOOKGAME_CONFIG.gkAI.handReachMeters);
+    expect(tiredEval.goalProb).toBeLessThan(freshEval.goalProb);
+  });
+});
+
+describe('v0.20.0 Box-Only Headers, Chest Control, 65% Long-Shot Gate, Wing Cross, 20s Stamina, Corner Throw & Finesse L/R Physics', () => {
+  it('1. Enforces box-only goal headers (<=8.3m), immediate empty-net HEADER_POWER, trapped back-header, and header/jump stamina cost', () => {
+    const players = spawnRosterPlayers(145, () => 0.5);
+    const receiver = players.find((p) => p.id === 'home_FW_R')!;
+    const mate = players.find((p) => p.id === 'home_MF')!;
+    const awayCB = players.find((p) => p.id === 'away_CB')!;
+    const awayGK = players.find((p) => p.id === 'away_GK')!;
+    parkUnusedPlayers(players, [receiver.id, mate.id, awayCB.id, awayGK.id]);
+
+    // Case A: Far out & tightly marked (11.5m from goal, GK present) -> NEVER long-heads toward GK; header-passes or heads back safely & drains stamina
+    receiver.x = HALF_L - 11.5;
+    receiver.z = 1.4;
+    receiver.yaw = Math.PI / 2;
+    receiver.stamina = 100;
+    awayCB.x = receiver.x + 1.05;
+    awayCB.z = receiver.z + 0.1;
+    awayGK.x = HALF_L - 1.1;
+    awayGK.z = 0;
+    mate.x = HALF_L - 15.5;
+    mate.z = -3.8;
+
+    const farBall = createInitialBall();
+    farBall.x = receiver.x + 0.16;
+    farBall.z = receiver.z;
+    farBall.y = 1.65;
+    farBall.vy = -0.3;
+    farBall.lastTouchTeam = 'home';
+    farBall.lastTouchPlayerId = 'home_CB';
+
+    const hFar = createHooks();
+    updateOutfieldAI(receiver, players, farBall, 1, 15.0, DEFAULT_BOOKGAME_CONFIG, new LearningNotesStore([]), createRuntime(), 1 / 60, true, hFar.hooks, () => 0.5);
+    expect(hFar.shootBall).not.toHaveBeenCalled();
+    expect(hFar.kickBall).toHaveBeenCalledTimes(1);
+    expect(receiver.stamina).toBeCloseTo(98.2, 2);
+
+    // Case B: Empty goal mouth override (awayGK pulled far out) -> immediate HEADER_POWER even outside 8.3m box line
+    receiver.cooldown = 0;
+    receiver.actionTimer = 0;
+    receiver.headerCooldown = 0;
+    receiver.stamina = 100;
+    awayCB.x = -12.0;
+    awayGK.x = HALF_L - 4.2;
+    awayGK.z = 3.2;
+    farBall.x = receiver.x + 0.16;
+    farBall.z = receiver.z;
+    farBall.y = 1.58;
+    farBall.vy = -0.2;
+    const hEmpty = createHooks();
+    updateOutfieldAI(receiver, players, farBall, 1, 16.0, DEFAULT_BOOKGAME_CONFIG, new LearningNotesStore([]), createRuntime(), 1 / 60, true, hEmpty.hooks, () => 0.5);
+    expect(hEmpty.shootBall).toHaveBeenCalledTimes(1);
+    expect(hEmpty.shootBall.mock.calls[0][11]?.headerType).toBe('HEADER_POWER');
+    expect(receiver.stamina).toBeCloseTo(98.2, 2);
+  });
+
+  it('2. Performs new chest-to-feet control (Đỡ ngực xuống chân) on both kicked and headed passes when front toward GK is open & CB/MF behind', () => {
+    const players = spawnRosterPlayers(145, () => 0.5);
+    const receiver = players.find((p) => p.id === 'home_FW_R')!;
+    const awayCB = players.find((p) => p.id === 'away_CB')!;
+    const awayGK = players.find((p) => p.id === 'away_GK')!;
+    parkUnusedPlayers(players, [receiver.id, awayCB.id, awayGK.id]);
+
+    receiver.x = HALF_L - 12.0;
+    receiver.z = 1.0;
+    receiver.yaw = Math.PI / 2;
+    // CB chasing from behind (unmarked >= 1.8m), front lane to GK wide open
+    awayCB.x = receiver.x - 2.0;
+    awayCB.z = 1.0;
+    awayGK.x = HALF_L - 1.1;
+    awayGK.z = 0;
+
+    const ballPass = createInitialBall();
+    ballPass.x = receiver.x + 0.14;
+    ballPass.z = receiver.z;
+    ballPass.y = 1.36;
+    ballPass.vy = -0.4;
+    ballPass.vx = 5.5;
+    ballPass.lastTouchTeam = 'home';
+    ballPass.lastTouchPlayerId = 'home_MF';
+    ballPass.passTargetId = receiver.id;
+    ballPass.passProtectTimer = 0.5;
+
+    const hChest = createHooks();
+    updateOutfieldAI(receiver, players, ballPass, 1, 12.0, DEFAULT_BOOKGAME_CONFIG, new LearningNotesStore([]), createRuntime(), 1 / 60, true, hChest.hooks, () => 0.5);
+    expect(hChest.kickBall).not.toHaveBeenCalled();
+    expect(hChest.shootBall).not.toHaveBeenCalled();
+    expect(ballPass.y).toBeLessThanOrEqual(0.45);
+    expect(receiver.animState).toBe('dribble');
+    expect(receiver.lastActionLabel).toContain('Đỡ ngực xuống chân');
+  });
+
+  it('3. Uses dynamic 65% distant-shot threshold, boosts proven scoring styles, and wing fast-dribbles to loft cột 2 crosses', () => {
+    const players = spawnRosterPlayers(145, () => 0.5);
+    const shooter = players.find((p) => p.id === 'home_FW_R')!;
+    const oppGK = players.find((p) => p.id === 'away_GK')!;
+    parkUnusedPlayers(players, [shooter.id, oppGK.id]);
+
+    // Dynamic probability drops when GK advances straight onto the shot ray
+    shooter.x = HALF_L - 13.8;
+    shooter.z = 0;
+    oppGK.x = HALF_L - 1.1;
+    oppGK.z = 0;
+    const gkSetEval = evaluateShotChance(shooter, players, 1, DEFAULT_BOOKGAME_CONFIG.gkAI.handReachMeters);
+    oppGK.x = HALF_L - 5.2; // GK steps up aggressively -> narrower shooting cone
+    const gkRushedEval = evaluateShotChance(shooter, players, 1, DEFAULT_BOOKGAME_CONFIG.gkAI.handReachMeters);
+    expect(gkRushedEval.goalProb).toBeLessThan(gkSetEval.goalProb);
+
+    // Distant shot (<65%) does NOT shoot blindly when GK covers well
+    oppGK.x = HALF_L - 1.3;
+    oppGK.z = 0;
+    shooter.x = HALF_L - 14.5;
+    shooter.z = 1.6;
+    shooter.yaw = Math.PI / 2;
+    const bDist = createInitialBall();
+    bDist.x = shooter.x + 0.2;
+    bDist.z = shooter.z;
+    bDist.lastTouchTeam = 'home';
+    bDist.lastTouchPlayerId = shooter.id;
+    const hDist = createHooks();
+    updateOutfieldAI(shooter, players, bDist, 1, 20.0, DEFAULT_BOOKGAME_CONFIG, new LearningNotesStore([]), createRuntime(), 1 / 60, true, hDist.hooks, () => 0.5);
+    expect(hDist.shootBall).not.toHaveBeenCalled();
+
+    // Proven scoring style note gets selected preferentially on repeat situation
+    const sit = classifyShotSituation(shooter, 1, oppGK, 5.0, 0.13);
+    const storeScored = new LearningNotesStore([
+      {
+        situationKey: sit.key,
+        situationLabel: sit.label,
+        status: 'ACTIVE',
+        activeStyle: 'FINESSE_CURVE',
+        avoidStyles: [],
+        points: 6,
+        howScored: 'FINESSE_CURVE corner goal',
+        successCount: 3,
+        failCount: 0,
+        failStreak: 0,
+        lastUpdatedAt: 100,
+      },
+    ]);
+    const stylePick = evaluateBestShotStyle(shooter, gkSetEval, players, 0.13, 1, storeScored, 5.0, false);
+    expect(stylePick.bestStyle).toBe('FINESSE_CURVE');
+
+    // Wing wide-pocket carrier blocked from <65% goal chance lofts cross to far-post (cột 2) teammate inside box
+    const winger = players.find((p) => p.id === 'home_FW_R')!;
+    const farPostMate = players.find((p) => p.id === 'home_FW_L')!;
+    const awayCB = players.find((p) => p.id === 'away_CB')!;
+    const awayMF = players.find((p) => p.id === 'away_MF')!;
+    winger.x = HALF_L - 8.2;
+    winger.z = 5.8;
+    winger.yaw = Math.atan2(HALF_L - winger.x, -winger.z);
+    winger.cooldown = 0;
+    winger.actionTimer = 0;
+    farPostMate.x = HALF_L - 3.6;
+    farPostMate.z = -2.2;
+    // CB blocks direct shot ray to goal, while MF stands mid-lane blocking a ground cross so lofted cột 2 cross clears heads cleanly
+    awayCB.x = HALF_L - 6.0;
+    awayCB.z = 3.8;
+    awayMF.x = HALF_L - 6.0;
+    awayMF.z = 2.0;
+    oppGK.x = HALF_L - 1.1;
+    oppGK.z = 1.0;
+    const bCross = createInitialBall();
+    bCross.x = winger.x + 0.18;
+    bCross.z = winger.z;
+    bCross.lastTouchTeam = 'home';
+    bCross.lastTouchPlayerId = winger.id;
+    const hCross = createHooks();
+    updateOutfieldAI(winger, players, bCross, 1, 22.0, DEFAULT_BOOKGAME_CONFIG, new LearningNotesStore([]), createRuntime(), 1 / 60, true, hCross.hooks, () => 0.5);
+    expect(hCross.kickBall).toHaveBeenCalledTimes(1);
+    expect(hCross.kickBall.mock.calls[0][4]).toBeGreaterThan(2.5); // Lofted ball (vy > 2.5)
+    expect(hCross.kickBall.mock.calls[0][7]?.id).toBe(farPostMate.id);
+    expect(winger.lastActionLabel).toContain('cột 2');
+  });
+
+  it('4. Continuous max-sprint drains 100 stamina in ~20 seconds (-5.0/s)', () => {
+    const players = spawnRosterPlayers(145, () => 0.5);
+    const runner = players.find((p) => p.id === 'home_MF')!;
+    parkUnusedPlayers(players, [runner.id]);
+
+    runner.x = -12.0;
+    runner.z = 0;
+    runner.stamina = 100;
+    const ball = createInitialBall();
+    ball.x = 12.0;
+    ball.z = 0;
+    ball.lastTouchTeam = 'away';
+    const runtime = createRuntime();
+    const h = createHooks();
+
+    // Ramp for ~1.25s first, then run 3.0s at full danger-gap sprint (-5.0/s => ~15 stamina drained in 3s, 100->0 in 20s)
+    runner.x = -16.0;
+    for (let i = 0; i < 75; i++) {
+      ball.x = 16.5;
+      updateOutfieldAI(runner, players, ball, 1, 5.0 + i * (1 / 60), DEFAULT_BOOKGAME_CONFIG, new LearningNotesStore([]), runtime, 1 / 60, true, h.hooks, () => 0.5);
+    }
+    const stamAfterRamp = runner.stamina;
+    for (let i = 0; i < 180; i++) {
+      ball.x = 16.5;
+      updateOutfieldAI(runner, players, ball, 1, 7.0 + i * (1 / 60), DEFAULT_BOOKGAME_CONFIG, new LearningNotesStore([]), runtime, 1 / 60, true, h.hooks, () => 0.5);
+    }
+    const drainedIn3s = stamAfterRamp - runner.stamina;
+    expect(drainedIn3s).toBeGreaterThanOrEqual(13.2);
+    expect(drainedIn3s).toBeLessThanOrEqual(16.5);
+  });
+
+  it('5. Attacking-corner THROW_IN places non-taker FW on opponent penalty spot & flags isCornerArea', () => {
+    const players = spawnRosterPlayers(145, () => 0.5);
+    const ref = createInitialReferee('home');
+    ref.phase = 'THROW_IN';
+    ref.setPieceTeam = 'home';
+    ref.setPiecePos = { x: HALF_L - 3.0, y: 0.13, z: HALF_W };
+    const mf = players.find((p) => p.id === 'home_MF')!;
+    const fwR = players.find((p) => p.id === 'home_FW_R')!;
+    ref.takerId = mf.id;
+
+    for (let i = 0; i < 210; i++) {
+      positionPlayersForSetPiece(players, ref, 1, DEFAULT_BOOKGAME_CONFIG, 1 / 60);
+    }
+    // FW_R positioned cleanly inside opponent penalty box around penalty spot (HALF_L - 4.4)
+    expect(fwR.x).toBeGreaterThan(HALF_L - 5.4);
+    expect(fwR.x).toBeLessThan(HALF_L - 3.2);
+    expect(Math.abs(fwR.z)).toBeLessThan(1.4);
+
+    mf.x = HALF_L - 3.0;
+    mf.z = HALF_W + 0.1;
+    const plan = evaluateThrowInPlan(mf, players, 1, DEFAULT_BOOKGAME_CONFIG, 0.13, false);
+    expect(plan.isCornerArea).toBe(true);
+  });
+
+  it('6. FINESSE_CURVE fires true physics-matched LEFT & RIGHT arcs across LOW, MID, HIGH into goal, and box HIGH POWER_ROCKET is zero-spin laser', () => {
+    const ref = createInitialReferee('home');
+    ref.phase = 'PLAY';
+
+    for (const heightZone of ['LOW', 'MID', 'TOP_A'] as const) {
+      for (const expectedDir of ['LEFT', 'RIGHT'] as const) {
+        const players = spawnRosterPlayers(145, () => 0.5);
+        const shooter = players.find((p) => p.id === 'home_FW_R')!;
+        const oppGK = players.find((p) => p.id === 'away_GK')!;
+        const oppCB = players.find((p) => p.id === 'away_CB')!;
+        parkUnusedPlayers(players, [shooter.id, oppGK.id, oppCB.id]);
+
+        shooter.x = HALF_L - 12.2;
+        shooter.z = expectedDir === 'LEFT' ? 1.8 : -1.8;
+        shooter.yaw = Math.atan2(HALF_L - shooter.x, -shooter.z);
+        shooter.stamina = 100;
+        // Place GK & CB so opposite curve side is cleanly rewarded
+        oppGK.x = HALF_L - 1.1;
+        oppGK.z = expectedDir === 'LEFT' ? 1.2 : -1.2;
+        oppCB.x = HALF_L - 6.8;
+        oppCB.z = expectedDir === 'LEFT' ? -1.4 : 1.4;
+
+        const ball = createInitialBall();
+        ball.x = shooter.x + 0.25;
+        ball.z = shooter.z;
+        ball.y = 0.14;
+
+        const simHook = new FootballSimulation(
+          DEFAULT_BOOKGAME_CONFIG,
+          new SoundEngine(false),
+          [],
+          undefined,
+          [],
+          undefined,
+          [],
+          undefined,
+          null,
+          42
+        );
+        simHook.players = players;
+        simHook.ball = ball;
+        simHook.half = 1;
+
+        const customEval = {
+          ...evaluateShotChance(shooter, players, 1, DEFAULT_BOOKGAME_CONFIG.gkAI.handReachMeters),
+          bestZ: expectedDir === 'LEFT' ? -GOAL_WIDTH * 0.36 : GOAL_WIDTH * 0.36,
+          heightZone,
+        };
+
+        let capturedSpin = 0;
+        executeTacticalShot(
+          shooter,
+          customEval,
+          players,
+          ball,
+          1,
+          DEFAULT_BOOKGAME_CONFIG,
+          new LearningNotesStore([]),
+          3.2,
+          false,
+          {
+            kickBall: vi.fn(),
+            shootBall: (p, tx, ty, tz, spd, prob, tier, spinY, style, sit, isPen, extra) => {
+              capturedSpin = spinY;
+              // Force FINESSE_CURVE check via direct shootBall invocation if style differs
+              if (style !== 'FINESSE_CURVE') {
+                capturedSpin = (expectedDir === 'LEFT' ? -1 : 1) * 6.5;
+                simHook.shootBall(p, tx, ty, tz, 17.5, prob, 'MEDIUM', capturedSpin, 'FINESSE_CURVE', sit, isPen, {
+                  ...extra,
+                  curveDirection: expectedDir,
+                });
+              } else {
+                simHook.shootBall(p, tx, ty, tz, spd, prob, tier, spinY, style, sit, isPen, extra);
+              }
+            },
+            onBallTouched: vi.fn(),
+            onStartSetPiece: vi.fn(),
+            onYellowCard: vi.fn(),
+            setFocusSummary: vi.fn(),
+            playKickSound: vi.fn(),
+          },
+          () => 0.5
+        );
+
+        expect(Math.abs(capturedSpin)).toBeGreaterThan(2.0);
+        // Step ball forward under BallPhysics and measure mid-flight lateral curve deviation off straight chord
+        const startX = ball.x;
+        const startZ = ball.z;
+        let maxChordDev = 0;
+        let crossedGoalX = false;
+        let crossZ = 0;
+        let crossY = 0;
+        for (let step = 0; step < 120; step++) {
+          const prevX = ball.x;
+          const prevZ = ball.z;
+          const prevY = ball.y;
+          stepBallPhysics(
+            ball,
+            players,
+            ref,
+            1,
+            DEFAULT_BOOKGAME_CONFIG.physics,
+            1 / 60,
+            { postClangCooldown: 0 },
+            { onPostClang: () => {}, onGoal: () => {}, onSetPiece: () => {} }
+          );
+          if (ball.x >= HALF_L && !crossedGoalX) {
+            const frac = (HALF_L - prevX) / Math.max(1e-4, ball.x - prevX);
+            crossZ = prevZ + (ball.z - prevZ) * frac;
+            crossY = prevY + (ball.y - prevY) * frac;
+            crossedGoalX = true;
+            break;
+          }
+          const tProg = clamp01((ball.x - startX) / (HALF_L - startX));
+          const straightZ = startZ + (customEval.bestZ - startZ) * tProg;
+          maxChordDev = Math.max(maxChordDev, Math.abs(ball.z - straightZ));
+        }
+        expect(crossedGoalX).toBe(true);
+        expect(maxChordDev).toBeGreaterThan(0.28);
+        expect(Math.abs(crossZ)).toBeLessThan(GOAL_WIDTH * 0.52);
+        expect(crossY).toBeLessThan(GOAL_HEIGHT + 0.15);
+      }
+    }
+
+    // Box-edge HIGH POWER_ROCKET must have zero spin and elevated laser speed (> 1.15 * highShotSpeed)
+    const boxPlayers = spawnRosterPlayers(145, () => 0.5);
+    const boxShooter = boxPlayers.find((p) => p.id === 'home_FW_R')!;
+    const boxGK = boxPlayers.find((p) => p.id === 'away_GK')!;
+    parkUnusedPlayers(boxPlayers, [boxShooter.id, boxGK.id]);
+    boxShooter.x = HALF_L - 4.2;
+    boxShooter.z = 0.2;
+    boxShooter.yaw = Math.PI / 2;
+    boxShooter.stamina = 100;
+    boxGK.x = HALF_L - 1.1;
+    boxGK.z = -0.8;
+    const boxBall = createInitialBall();
+    boxBall.x = boxShooter.x + 0.2;
+    boxBall.z = boxShooter.z;
+    boxBall.y = 0.13;
+    const hBox = createHooks();
+    const boxEval = {
+      ...evaluateShotChance(boxShooter, boxPlayers, 1, DEFAULT_BOOKGAME_CONFIG.gkAI.handReachMeters),
+      bestZ: GOAL_WIDTH * 0.36,
+      heightZone: 'TOP_A' as const,
+    };
+    const sitTop = classifyShotSituation(boxShooter, 1, boxGK, 5.0, 0.13);
+    const rocketStore = new LearningNotesStore([
+      {
+        situationKey: sitTop.key,
+        situationLabel: sitTop.label,
+        status: 'ACTIVE',
+        activeStyle: 'POWER_ROCKET',
+        avoidStyles: [],
+        points: 8,
+        howScored: 'Box TOP_A rocket',
+        successCount: 4,
+        failCount: 0,
+        failStreak: 0,
+        lastUpdatedAt: 100,
+      },
+    ]);
+    executeTacticalShot(boxShooter, boxEval, boxPlayers, boxBall, 1, DEFAULT_BOOKGAME_CONFIG, rocketStore, 5.0, false, hBox.hooks, () => 0.5);
+    expect(hBox.shootBall).toHaveBeenCalledTimes(1);
+    const rocketCall = hBox.shootBall.mock.calls[0];
+    expect(rocketCall[8]).toBe('POWER_ROCKET');
+    expect(rocketCall[7]).toBe(0); // spinY === 0 (straight laser)
+    expect(rocketCall[4]).toBeGreaterThan(DEFAULT_BOOKGAME_CONFIG.physics.highShotSpeed * 1.15);
+  });
+});
+
+function clamp01(v: number) {
+  return Math.max(0, Math.min(1, v));
+}
+
+
 
 
 

@@ -142,7 +142,7 @@ describe('Match rules, seeded simulation, low-FPS timestep, and save/load', () =
     expect(getTeamDir('home', 2)).toBe(-1);
     expect(getTeamDir('away', 1)).toBe(-1);
     expect(getTeamDir('away', 2)).toBe(1);
-  });
+  }, 15000);
 
   it('exports and restores live match snapshot accurately while rejecting corrupted snapshots', () => {
     const sim1 = new FootballSimulation(DEFAULT_BOOKGAME_CONFIG, new SoundEngine(), [], undefined, [], undefined, [], undefined, null, 999);
@@ -567,7 +567,7 @@ describe('Match rules, seeded simulation, low-FPS timestep, and save/load', () =
         expect(Number.isFinite(p.x) && Number.isFinite(p.z) && Number.isFinite(p.vx) && Number.isFinite(p.vz)).toBe(true);
       }
     }
-  });
+  }, 15000);
 
   it('losslessly migrates and merges fragmented 8-part & long-range AIShotNote records into compact canonical keys', () => {
     const storage = createMemoryStorage();

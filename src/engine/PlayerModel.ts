@@ -16,6 +16,9 @@ export interface ArticulatedPlayerRig {
   rightKnee: THREE.Group;
   shadowDisc: THREE.Mesh;
   footMarkerRing: THREE.Mesh;
+  staminaHolder?: THREE.Group;
+  staminaBarMesh?: THREE.Mesh;
+  staminaUniform?: { value: number };
   cardIndicator?: THREE.Mesh;
   stridePhase: number;
   smoothedSpeed: number;
@@ -176,6 +179,44 @@ export function createPlayerRig(opts: {
   footMarkerRing.position.y = 0.03;
   root.add(footMarkerRing);
 
+  // Small pure-white circular stamina ring under outfield players' feet (drains left -> right, no text/numbers)
+  const staminaHolder = new THREE.Group();
+  const staminaOuterRadius = 0.305;
+  const staminaGeo = new THREE.RingGeometry(0.26, staminaOuterRadius, 40);
+  const staminaUniform = { value: 1.0 };
+  const staminaMat = new THREE.ShaderMaterial({
+    uniforms: {
+      uStamina: staminaUniform,
+      uRadius: { value: staminaOuterRadius },
+    },
+    vertexShader: `
+      varying vec2 vRingPos;
+      void main() {
+        vRingPos = position.xy;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: `
+      uniform float uStamina;
+      uniform float uRadius;
+      varying vec2 vRingPos;
+      void main() {
+        float normX = clamp((vRingPos.x + uRadius) / max(0.001, 2.0 * uRadius), 0.0, 1.0);
+        if (uStamina <= 0.005 || normX < (1.0 - uStamina)) discard;
+        gl_FragColor = vec4(1.0, 1.0, 1.0, 0.92);
+      }
+    `,
+    transparent: true,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+  });
+  const staminaBarMesh = new THREE.Mesh(staminaGeo, staminaMat);
+  staminaBarMesh.rotation.x = -Math.PI / 2;
+  staminaBarMesh.position.y = 0.032;
+  staminaHolder.add(staminaBarMesh);
+  staminaHolder.visible = !isGK && !isRef;
+  root.add(staminaHolder);
+
   // Pelvis / Shorts (hip height 0.86 when standing)
   const pelvis = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.24, 0.26), shortsMat);
   pelvis.position.set(0, 0.86, 0);
@@ -326,6 +367,9 @@ export function createPlayerRig(opts: {
     rightKnee: rightLeg.knee,
     shadowDisc,
     footMarkerRing,
+    staminaHolder,
+    staminaBarMesh,
+    staminaUniform,
     cardIndicator,
     stridePhase: Math.random() * Math.PI * 2,
     smoothedSpeed: 0,
@@ -377,6 +421,15 @@ export function updatePlayerRigAnimation(
     entity.yaw,
     1 - Math.exp(-9.8 * safeDt)
   );
+
+  if (rig.staminaHolder && rig.staminaUniform) {
+    const showStaminaRing = entity.role !== 'GK' && entity.number > 0 && !entity.isEjected;
+    rig.staminaHolder.visible = showStaminaRing;
+    if (showStaminaRing) {
+      rig.staminaHolder.rotation.y = -rig.root.rotation.y;
+      rig.staminaUniform.value = THREE.MathUtils.clamp(entity.stamina / 100, 0, 1);
+    }
+  }
 
   const baseY = Math.max(0, entity.y);
 
@@ -614,60 +667,66 @@ export function updatePlayerRigAnimation(
     }
     case 'gkDiveLeftLow':
     case 'gkDiveLeftHigh': {
-      // Player LEFT is +X in local rig -> negative rotation around +Z tilts body/head toward +X (LEFT)!
+      // 0..0.33: explosive horizontal leap & reach; 0.33..0.78: prone turf slide/lie; 0.78..1.0: push-up stand-up (~0.60s recovery)
       const isHigh = entity.animState === 'gkDiveLeftHigh';
-      const curve = Math.sin(Math.min(1, p) * Math.PI);
-      bodyRotZ = -1.22 * curve;
-      bodyPosY = Math.max(0.14, (isHigh ? 0.62 : 0.22) * curve);
-      torsoX = 0.16 * curve;
-      torsoZ = -0.14 * curve;
-      // Head turns/lifts on the LEFT toward the incoming ball
-      headZ = 0.62 * curve;
-      headX = -0.24 * curve;
-      headY = 0.34 * curve;
-      // Left arm leads full-extension toward +X; Right arm cups across along left push direction
-      lShoX = -2.35 * curve;
-      rShoX = -2.0 * curve;
-      lShoZ = 0.34 * curve;
-      rShoZ = 0.16 * curve;
-      lElbX = -0.06;
-      rElbX = -0.06;
-      lHipZ = 0.16 * curve;
-      rHipZ = 0.06 * curve;
-      lKneeX = 0.28;
-      rKneeX = 0.28;
+      const airLift = p < 0.33 ? Math.sin((p / 0.33) * Math.PI) : 0;
+      const lieFactor =
+        p < 0.28 ? Math.sin((p / 0.28) * (Math.PI * 0.5)) : p < 0.78 ? 1.0 : 1 - (p - 0.78) / 0.22;
+      const standPush = p >= 0.78 ? Math.sin(((p - 0.78) / 0.22) * Math.PI) : 0;
+      bodyRotZ = -1.32 * lieFactor;
+      bodyPosY = isHigh
+        ? Math.max(0.16, 0.96 * airLift + baseY * 0.42 + 0.16 * (1 - airLift))
+        : Math.max(0.14, 0.22 * airLift + 0.14 * lieFactor);
+      torsoX = 0.16 * lieFactor + 0.32 * standPush;
+      torsoZ = -0.14 * lieFactor;
+      headZ = 0.58 * lieFactor;
+      headX = -0.22 * lieFactor;
+      headY = 0.34 * lieFactor;
+      lShoX = -2.35 * lieFactor - 0.45 * standPush;
+      rShoX = -2.0 * lieFactor - 0.45 * standPush;
+      lShoZ = 0.34 * lieFactor;
+      rShoZ = 0.16 * lieFactor;
+      lElbX = standPush > 0.1 ? -0.35 : -0.06;
+      rElbX = standPush > 0.1 ? -0.35 : -0.06;
+      lHipZ = 0.16 * lieFactor;
+      rHipZ = 0.06 * lieFactor;
+      lKneeX = 0.28 + 0.38 * standPush;
+      rKneeX = 0.28 + 0.38 * standPush;
       break;
     }
     case 'gkDiveRightLow':
     case 'gkDiveRightHigh': {
-      // Player RIGHT is -X in local rig -> positive rotation around +Z tilts body/head toward -X (RIGHT)!
+      // 0..0.33: explosive horizontal leap & reach; 0.33..0.78: prone turf slide/lie; 0.78..1.0: push-up stand-up (~0.60s recovery)
       const isHigh = entity.animState === 'gkDiveRightHigh';
-      const curve = Math.sin(Math.min(1, p) * Math.PI);
-      bodyRotZ = 1.22 * curve;
-      bodyPosY = Math.max(0.14, (isHigh ? 0.62 : 0.22) * curve);
-      torsoX = 0.16 * curve;
-      torsoZ = 0.14 * curve;
-      // Head turns/lifts on the RIGHT toward the incoming ball
-      headZ = -0.62 * curve;
-      headX = -0.24 * curve;
-      headY = -0.34 * curve;
-      // Right arm leads full-extension toward -X; Left arm cups across along right push direction
-      rShoX = -2.35 * curve;
-      lShoX = -2.0 * curve;
-      rShoZ = -0.34 * curve;
-      lShoZ = -0.16 * curve;
-      lElbX = -0.06;
-      rElbX = -0.06;
-      rHipZ = -0.16 * curve;
-      lHipZ = -0.06 * curve;
-      lKneeX = 0.28;
-      rKneeX = 0.28;
+      const airLift = p < 0.33 ? Math.sin((p / 0.33) * Math.PI) : 0;
+      const lieFactor =
+        p < 0.28 ? Math.sin((p / 0.28) * (Math.PI * 0.5)) : p < 0.78 ? 1.0 : 1 - (p - 0.78) / 0.22;
+      const standPush = p >= 0.78 ? Math.sin(((p - 0.78) / 0.22) * Math.PI) : 0;
+      bodyRotZ = 1.32 * lieFactor;
+      bodyPosY = isHigh
+        ? Math.max(0.16, 0.96 * airLift + baseY * 0.42 + 0.16 * (1 - airLift))
+        : Math.max(0.14, 0.22 * airLift + 0.14 * lieFactor);
+      torsoX = 0.16 * lieFactor + 0.32 * standPush;
+      torsoZ = 0.14 * lieFactor;
+      headZ = -0.58 * lieFactor;
+      headX = -0.22 * lieFactor;
+      headY = -0.34 * lieFactor;
+      rShoX = -2.35 * lieFactor - 0.45 * standPush;
+      lShoX = -2.0 * lieFactor - 0.45 * standPush;
+      rShoZ = -0.34 * lieFactor;
+      lShoZ = -0.16 * lieFactor;
+      lElbX = standPush > 0.1 ? -0.35 : -0.06;
+      rElbX = standPush > 0.1 ? -0.35 : -0.06;
+      rHipZ = -0.16 * lieFactor;
+      lHipZ = -0.06 * lieFactor;
+      lKneeX = 0.28 + 0.38 * standPush;
+      rKneeX = 0.28 + 0.38 * standPush;
       break;
     }
     case 'gkJumpParry': {
       // Athletic vertical leap extending both gloves high upward to push/tip high shots away
       const leap = Math.sin(Math.min(1, p) * Math.PI);
-      bodyPosY = baseY + 0.08 * leap;
+      bodyPosY = baseY + 0.28 * leap;
       torsoX = -0.18 * leap;
       headX = -0.32 * leap; // Eyes angled upward tracking high ball
       lHipX = -0.28 * leap;

@@ -12,6 +12,7 @@ import {
   TeamId,
 } from '../types/game';
 import {
+  BOX_DEPTH,
   GOAL_HEIGHT,
   GOAL_WIDTH,
   HALF_L,
@@ -78,6 +79,10 @@ export interface OutfieldRuntimeState {
     string,
     { partnerId: string; targetX: number; targetZ: number; untilSec: number }
   >;
+  exhaustedIds?: Set<string>;
+  sprintRampById?: Record<string, number>;
+  fastDribbleUntilById?: Record<string, number>;
+  prevDesiredDirById?: Record<string, { x: number; z: number }>;
 }
 
 function scheduleGiveAndGoRun(
@@ -495,7 +500,14 @@ export function handleActiveActionTimer(
     p.z = clamp(p.z + p.vz * dt, -GOAL_WIDTH / 2 - 1.2, GOAL_WIDTH / 2 + 1.2);
     p.targetYaw = Math.atan2(b.x - p.x, b.z - p.z);
     p.yaw = moveAngleToward(p.yaw, p.targetYaw, 8 * dt);
-    const diveDamp = Math.pow(0.14, dt);
+    const progress = p.actionDuration > 0 ? clamp(1 - p.actionTimer / p.actionDuration, 0, 1) : 1;
+    // Preserve lateral dive glide during first ~0.30s airborne/lunge phase, then slide to rest for ~0.60s ground recovery
+    const diveDamp =
+      p.animState === 'gkJumpParry'
+        ? Math.pow(0.24, dt)
+        : progress < 0.34
+          ? Math.pow(0.62, dt)
+          : Math.pow(0.06, dt);
     p.vx *= diveDamp;
     p.vz *= diveDamp;
     onGKSaveCheck(p);
@@ -615,10 +627,91 @@ export function executeTacticalShot(
           : 0.74 + rng() * 0.40;
   }
 
+  const simulateFinesseArc = (
+    startX: number,
+    startY: number,
+    startZ: number,
+    launchYaw: number,
+    speed: number,
+    targetYVal: number,
+    spinYVal: number,
+    goalX: number,
+    goalZGuess: number,
+    grav: number,
+    turfFric: number,
+    restit: number
+  ): { endZ: number; endY: number; midX: number; midZ: number; bouncedEarly: boolean } => {
+    const gDist = Math.max(0.5, Math.hypot(goalX - startX, goalZGuess - startZ));
+    const dragArg = clamp(1 - (gDist * AIR_DRAG_RATE) / Math.max(6, speed), 0.24, 0.99);
+    const estT = clamp(-Math.log(dragArg) / AIR_DRAG_RATE, 0.10, 1.85);
+    const reqVy = (targetYVal - startY + 0.5 * grav * estT * estT) / Math.max(0.15, estT);
+    let vx = Math.sin(launchYaw) * speed;
+    let vz = Math.cos(launchYaw) * speed;
+    let vy = clamp(reqVy, startY > 0.95 && targetYVal < startY - 0.25 ? -3.8 : 0.5, 11.8);
+    let px = startX;
+    let py = startY;
+    let pz = startZ;
+    let sp = spinYVal;
+    let midX = startX + (goalX - startX) * 0.5;
+    let midZ = startZ + (goalZGuess - startZ) * 0.5;
+    let midCaptured = false;
+    let bouncedEarly = false;
+    const subDt = 0.015;
+    const attackSign = Math.sign(goalX - startX) || 1;
+
+    for (let step = 0; step < 120; step++) {
+      const prevX = px;
+      const prevZ = pz;
+      const prevY = py;
+      if (Math.hypot(vx, vz) > 1.8 && Math.abs(sp) > 0.01) {
+        vx += -vz * sp * 0.165 * subDt;
+        vz += vx * sp * 0.165 * subDt;
+      }
+      vy -= grav * subDt;
+      px += vx * subDt;
+      py += vy * subDt;
+      pz += vz * subDt;
+
+      if (py <= b.radius) {
+        py = b.radius;
+        if (Math.abs(px - startX) < Math.abs(goalX - startX) * 0.78) bouncedEarly = true;
+        vy = vy < -1.1 ? -vy * restit : 0;
+        const groundDamp = Math.pow(turfFric, subDt * 60);
+        vx *= groundDamp;
+        vz *= groundDamp;
+        sp *= Math.pow(0.94, subDt * 60);
+      } else {
+        const airDamp = Math.pow(0.994, subDt * 60);
+        vx *= airDamp;
+        vz *= airDamp;
+      }
+
+      if (!midCaptured && (px - startX) * attackSign >= Math.abs(goalX - startX) * 0.5) {
+        midX = px;
+        midZ = pz;
+        midCaptured = true;
+      }
+      if ((px - goalX) * attackSign >= 0) {
+        const total = Math.max(1e-4, Math.abs(px - prevX));
+        const frac = clamp(Math.abs(goalX - prevX) / total, 0, 1);
+        return {
+          endZ: prevZ + (pz - prevZ) * frac,
+          endY: prevY + (py - prevY) * frac,
+          midX,
+          midZ,
+          bouncedEarly,
+        };
+      }
+      if (vx * attackSign <= 0.1) break;
+    }
+    return { endZ: pz, endY: py, midX, midZ, bouncedEarly };
+  };
+
   const expPrecision = 1 - expPoints * 0.036;
   const distNorm = clamp((sit.distGoal - 5.0) / 14.0, 0, 1);
   let finesseLaunchYaw = Math.atan2(oppGoalX - b.x, targetZ - b.z);
   let finesseLaunchDist = Math.max(0.5, Math.hypot(oppGoalX - b.x, targetZ - b.z));
+  const isInsideOrEdgeBox = sit.distGoal <= BOX_DEPTH + 1.5;
 
   switch (chosenStyle) {
     case 'PLACED_LIGHT':
@@ -634,9 +727,13 @@ export function executeTacticalShot(
       break;
     case 'POWER_ROCKET':
       tier = 'HIGH';
+      // Inside box top-corner laser rocket: extreme power & zero spin; outside box stays fast straight zero-spin
       baseSpeed =
-        config.physics.highShotSpeed * (0.92 + distNorm * 0.12 + (shotEval.isLongOpenShot ? 0.05 : 0));
-      curveSpin = (rng() - 0.5) * 0.8;
+        isInsideOrEdgeBox && shotHeightMode === 'HIGH'
+          ? config.physics.highShotSpeed * 1.24
+          : config.physics.highShotSpeed * (0.94 + distNorm * 0.10 + (shotEval.isLongOpenShot ? 0.02 : 0));
+      curveSpin = 0;
+      curveDirection = 'NONE';
       break;
     case 'CHIP_LOB':
       tier = 'LIGHT';
@@ -662,24 +759,34 @@ export function executeTacticalShot(
 
       if (shotEval.heightZone === 'TOP_A') {
         shotHeightMode = 'HIGH';
-        targetY = 1.56 + rng() * 0.26;
+        targetY = 1.56 + rng() * 0.24;
       } else if (shotEval.heightZone === 'LOW') {
         shotHeightMode = 'LOW';
-        targetY = 0.24 + rng() * 0.16;
+        targetY = 0.28 + rng() * 0.12;
       } else if (sit.isGkRushed && sit.distGoal < 10.5) {
         shotHeightMode = rng() < 0.55 ? 'LOW' : 'HIGH';
-        targetY = shotHeightMode === 'LOW' ? 0.24 + rng() * 0.16 : 1.54 + rng() * 0.26;
+        targetY = shotHeightMode === 'LOW' ? 0.28 + rng() * 0.12 : 1.54 + rng() * 0.24;
       } else {
         shotHeightMode = 'MID';
-        targetY = 0.88 + rng() * 0.34;
+        targetY = 0.90 + rng() * 0.28;
       }
 
-      const powerRatio = clamp(baseSpeed / config.physics.highShotSpeed, 0.55, 1.05);
-      const baseSpinMag = 2.6 + powerRatio * 2.15;
+      // Calibrate stronger visible banana curl for TOP_A/HIGH, MID, and LOW trajectories (matched to BallPhysics)
+      const baseSpinMag =
+        shotHeightMode === 'HIGH'
+          ? clamp(6.6 + distNorm * 2.4, 6.6, 9.0)
+          : shotHeightMode === 'MID'
+            ? clamp(5.8 + distNorm * 2.2, 5.8, 8.2)
+            : clamp(4.6 + distNorm * 1.8, 4.6, 6.6);
+      const strideSpeedPre = Math.hypot(p.vx, p.vz);
+      const preCalibBase = baseSpeed * (strideSpeedPre > 3.8 ? 0.93 : 0.96);
+      const staminaPreFactor = p.role === 'GK' || p.stamina >= 85 ? 1.0 : clamp(p.stamina / 85, 0, 1);
+      const estLaunchSpeed = preCalibBase * (0.84 + 0.16 * staminaPreFactor);
+
       const cornerCandidates = [
-        clamp(shotEval.bestZ, -GOAL_WIDTH * 0.42, GOAL_WIDTH * 0.42),
-        clamp((p.z >= 0 ? -1 : 1) * GOAL_WIDTH * 0.38, -GOAL_WIDTH * 0.42, GOAL_WIDTH * 0.42),
-        clamp((p.z >= 0 ? 1 : -1) * GOAL_WIDTH * 0.32, -GOAL_WIDTH * 0.42, GOAL_WIDTH * 0.42),
+        clamp(shotEval.bestZ, -GOAL_WIDTH * 0.41, GOAL_WIDTH * 0.41),
+        clamp((p.z >= 0 ? -1 : 1) * GOAL_WIDTH * 0.37, -GOAL_WIDTH * 0.41, GOAL_WIDTH * 0.41),
+        clamp((p.z >= 0 ? 1 : -1) * GOAL_WIDTH * 0.32, -GOAL_WIDTH * 0.41, GOAL_WIDTH * 0.41),
       ];
 
       let bestArcScore = -999;
@@ -688,34 +795,62 @@ export function executeTacticalShot(
         const baseDx = oppGoalX - b.x;
         const baseDz = gz - b.z;
         const baseLen = Math.max(0.5, Math.hypot(baseDx, baseDz));
-        const ux = baseDx / baseLen;
-        const uz = baseDz / baseLen;
-        const rightPerpX = -uz;
-        const rightPerpZ = ux;
         const aimYaw = Math.atan2(baseDx, baseDz);
 
-        const dragRemain = clamp(1 - (baseLen * AIR_DRAG_RATE) / Math.max(8.0, baseSpeed), 0.24, 0.98);
+        const dragRemain = clamp(1 - (baseLen * AIR_DRAG_RATE) / Math.max(8.0, estLaunchSpeed), 0.24, 0.98);
         const estFlight = -Math.log(dragRemain) / AIR_DRAG_RATE;
-        const rawTheta0 = 0.47 * 0.165 * baseSpinMag * estFlight;
-        const maxTheta0 = clamp(0.16 + distNorm * 0.12, 0.14, 0.28);
-        const theta0 = clamp(rawTheta0, 0.035, maxTheta0);
+        const rawTheta0 = 0.48 * 0.165 * baseSpinMag * estFlight;
+        const maxTheta0 = clamp(0.22 + distNorm * 0.16, 0.18, 0.40);
+        const theta0 = clamp(rawTheta0, 0.06, maxTheta0);
         const effSpinMag = baseSpinMag * (theta0 / Math.max(0.02, rawTheta0));
-        const midBowDist = 0.125 * 0.165 * effSpinMag * baseLen * estFlight;
 
         for (const dirChoice of ['LEFT', 'RIGHT'] as const) {
+          // LEFT = right-to-left bend (-spinSign toward -rightPerp); RIGHT = left-to-right bend (+spinSign toward +rightPerp)
           const spinSign = dirChoice === 'LEFT' ? -1 : 1;
+          const signedSpin = spinSign * effSpinMag;
           const bowSide = -spinSign;
-          const launchYaw = normalizeAngle(aimYaw - bowSide * theta0);
-          const lTargetX = b.x + Math.sin(launchYaw) * baseLen;
-          const lTargetZ = b.z + Math.cos(launchYaw) * baseLen;
-          const midX = b.x + baseDx * 0.50 + rightPerpX * bowSide * midBowDist;
-          const midZ = b.z + baseDz * 0.50 + rightPerpZ * bowSide * midBowDist;
+          let launchYaw = normalizeAngle(aimYaw - bowSide * theta0);
+          let simArc = simulateFinesseArc(
+            b.x,
+            b.y,
+            b.z,
+            launchYaw,
+            estLaunchSpeed,
+            targetY,
+            signedSpin,
+            oppGoalX,
+            gz,
+            config.physics.gravity,
+            config.physics.turfFriction,
+            config.physics.ballRestitution
+          );
+          // 2 exact physics correction iterations so L/R arcs curve cleanly onto targetZ for LOW/MID/HIGH
+          for (let iter = 0; iter < 2; iter++) {
+            const errZ = simArc.endZ - gz;
+            if (Math.abs(errZ) < 0.025) break;
+            const yawCorr = (errZ / Math.max(2.0, baseLen)) * dir;
+            launchYaw = normalizeAngle(launchYaw + clamp(yawCorr, -0.18, 0.18));
+            simArc = simulateFinesseArc(
+              b.x,
+              b.y,
+              b.z,
+              launchYaw,
+              estLaunchSpeed,
+              targetY,
+              signedSpin,
+              oppGoalX,
+              gz,
+              config.physics.gravity,
+              config.physics.turfFriction,
+              config.physics.ballRestitution
+            );
+          }
 
-          if (Math.abs(midZ) > HALF_W - 0.35) continue;
+          if (Math.abs(simArc.midZ) > HALF_W - 0.35 || Math.abs(simArc.endZ - gz) > 0.65) continue;
 
-          const seg1Clear = evaluatePassLane(b.x, b.z, midX, midZ, enemies);
-          const seg2Clear = evaluatePassLane(midX, midZ, oppGoalX, gz, enemies);
-          const gkClearMid = oppGK ? pointToSegmentDist(oppGK.x, oppGK.z, midX, midZ, oppGoalX, gz).dist : 3.0;
+          const seg1Clear = evaluatePassLane(b.x, b.z, simArc.midX, simArc.midZ, enemies);
+          const seg2Clear = evaluatePassLane(simArc.midX, simArc.midZ, oppGoalX, gz, enemies);
+          const gkClearMid = oppGK ? pointToSegmentDist(oppGK.x, oppGK.z, simArc.midX, simArc.midZ, oppGoalX, gz).dist : 3.0;
           const gkClearGoal = oppGK ? dist2D(oppGK.x, oppGK.z, oppGoalX, gz) : 3.0;
           const gkBestBonus = ci === 0 ? 0.55 : 0;
 
@@ -729,9 +864,9 @@ export function executeTacticalShot(
             bestArcScore = arcScore;
             targetZ = gz;
             curveDirection = dirChoice;
-            curveSpin = spinSign * effSpinMag;
-            launchTargetX = lTargetX;
-            launchTargetZ = lTargetZ;
+            curveSpin = signedSpin;
+            launchTargetX = b.x + Math.sin(launchYaw) * baseLen;
+            launchTargetZ = b.z + Math.cos(launchYaw) * baseLen;
             finesseLaunchYaw = launchYaw;
             finesseLaunchDist = baseLen;
           }
@@ -762,8 +897,9 @@ export function executeTacticalShot(
         ? 1.02
         : clamp(1.28 + (prePostureDelta - 0.60) * 0.68, 1.28, 2.05);
   const speedRatio = clamp(baseSpeed / config.physics.highShotSpeed, 0.45, 1.08);
+  const boxLaserTight = chosenStyle === 'POWER_ROCKET' && isInsideOrEdgeBox && shotHeightMode === 'HIGH' && prePostureDelta <= 0.45 ? 0.35 : 1.0;
   const powerScatter =
-    (0.12 + Math.pow(speedRatio, 1.85) * 0.52) * expPrecision * postureScatterMult * balanceScatterMult;
+    (0.12 + Math.pow(speedRatio, 1.85) * 0.52) * expPrecision * postureScatterMult * balanceScatterMult * boxLaserTight;
   const zJitter = (rng() - 0.5) * powerScatter;
   const riskyPostAttempt =
     shotEval.heightZone === 'TOP_A' ||
@@ -775,15 +911,22 @@ export function executeTacticalShot(
   const postSafeFrac = riskyPostAttempt ? 0.515 : sit.distGoal < 6.8 ? 0.46 : 0.45;
   const finalTargetZ = clamp(targetZ + zJitter, -GOAL_WIDTH * postSafeFrac, GOAL_WIDTH * postSafeFrac);
   const finalTargetY =
-    shotEval.heightZone === 'TOP_A' || prePostureDelta > 0.52
-      ? clamp(
-          targetY + (rng() - 0.45) * (shotEval.heightZone === 'TOP_A' ? 0.26 : 0.24 * clamp(prePostureDelta, 0.5, 1.4)),
-          0.16,
-          GOAL_HEIGHT + (shotEval.heightZone === 'TOP_A' || prePostureDelta > 0.7 ? 0.12 : -0.02)
-        )
-      : targetY;
+    chosenStyle === 'POWER_ROCKET' && isInsideOrEdgeBox && shotHeightMode === 'HIGH'
+      ? clamp(targetY, 1.56, GOAL_HEIGHT - 0.10)
+      : shotEval.heightZone === 'TOP_A' || prePostureDelta > 0.52
+        ? clamp(
+            targetY + (rng() - 0.45) * (shotEval.heightZone === 'TOP_A' ? 0.26 : 0.24 * clamp(prePostureDelta, 0.5, 1.4)),
+            0.16,
+            GOAL_HEIGHT + (shotEval.heightZone === 'TOP_A' || prePostureDelta > 0.7 ? 0.12 : -0.02)
+          )
+        : targetY;
   // Gentle ~5% base speed calibration when off-balance or rushing (strong balanced shots stay crisp)
-  const gentlePaceCalib = strideSpeed > 3.8 || prePostureDelta > 0.45 ? 0.93 : 0.96;
+  const gentlePaceCalib =
+    chosenStyle === 'POWER_ROCKET' && isInsideOrEdgeBox && shotHeightMode === 'HIGH'
+      ? 1.0
+      : strideSpeed > 3.8 || prePostureDelta > 0.45
+        ? 0.93
+        : 0.96;
   const calibratedBaseSpeed = baseSpeed * gentlePaceCalib;
   let finalLaunchX = oppGoalX;
   let finalLaunchZ = finalTargetZ;
@@ -830,6 +973,7 @@ function handleBallPossessionDecision(
   b: BallEntity,
   half: 1 | 2,
   clockSec: number,
+  dt: number,
   config: BookGameConfig,
   notes: LearningNotesStore,
   runtime: OutfieldRuntimeState,
@@ -988,7 +1132,8 @@ function handleBallPossessionDecision(
       distGoal < 21.5 &&
       (shotEval.gkGap >= 2.15 || dist2D(oppGK.x, oppGK.z, oppGoalX, 0) > 2.45 || Math.abs(oppGK.z) > 1.28)
   );
-  const canLongPunishGK = shotEval.isLongOpenShot && distGoal <= 23.0;
+  const canLongPunishGK =
+    config.outfieldAI.dribbleToCloseShotDist === 0 && shotEval.isLongOpenShot && distGoal <= 23.0;
   const canPunishOpenGoal = Boolean(
     gkWideOpenPunish &&
       (nearestOutfieldEnemyDist >= 1.85 || shotEval.laneOpen >= 0.58) &&
@@ -1004,18 +1149,35 @@ function handleBallPossessionDecision(
   );
   const minShotProb = Math.max(0.41, config.outfieldAI.shotThreshold * 0.88);
   const frontPathClear = isFrontPathClearToGoal(p, enemies, oppGoalX, dir);
+  const isFW = p.role === 'FW_L' || p.role === 'FW_R';
+  const oppGKOutDist = oppGK ? dist2D(oppGK.x, oppGK.z, oppGoalX, 0) : 0;
+  const oppGKDist = oppGK ? dist2D(p.x, p.z, oppGK.x, oppGK.z) : 99;
+  const in1v1WithGK = Boolean(
+    isFW && oppGK && frontPathClear && distGoal < 15.8 && (oppGKDist < 7.5 || oppGKOutDist > 2.25)
+  );
   const openDiagonalForwardDribble =
     preDribbleOpt.clearance >= 2.10 &&
     Math.sin(preDribbleOpt.yaw) * dir >= 0.42 &&
     nearestOutfieldEnemyDist >= Math.max(2.6, config.outfieldAI.dribbleUnmarkedDist * 0.68);
+  const driveInsideTargetDist =
+    isFW && frontPathClear
+      ? Math.min(config.outfieldAI.dribbleToCloseShotDist, 9.2)
+      : config.outfieldAI.dribbleToCloseShotDist;
+  const hasOpenThroughAssist = Boolean(
+    bestPass &&
+      bestPass.isThrough &&
+      bestPassEffectiveLane >= 0.54 &&
+      bestPass.mateSpace >= 1.95 &&
+      bestPass.forwardGain > 0.14
+  );
   const wantsCloseDribble =
     config.outfieldAI.dribbleToCloseShotDist > 0 &&
     (p.role !== 'CB' || p.x * dir >= 4.5) &&
-    distGoal > config.outfieldAI.dribbleToCloseShotDist &&
-    (frontPathClear || openDiagonalForwardDribble) &&
+    distGoal > driveInsideTargetDist &&
+    (frontPathClear || (openDiagonalForwardDribble && !hasOpenThroughAssist)) &&
     !gkOutOfGoalForCloseDribble &&
-    effectiveOwnGoalProb < 0.66 &&
-    preDribbleOpt.clearance >= 1.8;
+    effectiveOwnGoalProb < (distGoal >= 13.0 ? 0.65 : 0.66) &&
+    preDribbleOpt.clearance >= 1.65;
 
   const hasBetterPassOutlet = Boolean(
     (bestMateShot && bestMateShot.goalProb >= 0.28) || (bestPass && bestPass.laneOpen >= 0.54)
@@ -1143,16 +1305,24 @@ function handleBallPossessionDecision(
       )
   );
 
+  const gk1v1MatePriority = Boolean(
+    in1v1WithGK &&
+      bestMateShot &&
+      bestMateShot.goalProb >= Math.max(0.45, effectiveOwnGoalProb - 0.02)
+  );
+
   if (
     bestMateShot &&
     !keepOpenGoalOwnShot &&
     (!wantsCloseDribble ||
+      gk1v1MatePriority ||
       (bestMateShot.goalProb >= 0.78 &&
         dist2D(bestMateShot.mate.x, bestMateShot.mate.z, oppGoalX, 0) < distGoal - 1.2) ||
       (bestMateShot.goalProb >= 0.62 &&
         bestMateShot.goalProb > effectiveOwnGoalProb + 0.08 &&
         dist2D(bestMateShot.mate.x, bestMateShot.mate.z, oppGoalX, 0) < 12.5)) &&
-    (bestMateShot.goalProb > effectiveOwnGoalProb + squareCrossMinGain ||
+    (gk1v1MatePriority ||
+      bestMateShot.goalProb > effectiveOwnGoalProb + squareCrossMinGain ||
       ((shotBlockedDirectly || suppressBlindShot) && bestMateShot.goalProb >= 0.30))
   ) {
     const sqLane = bestMateShot.laneOpen;
@@ -1268,7 +1438,22 @@ function handleBallPossessionDecision(
     if (!skipFailedSquareCross) {
       clearGoalTurn();
       notes.finalizeDribbleOnRelease(p, sqLane, false);
-      const sqLoftPlan = passLoft ? computeBallisticLoftPass(config.physics.gravity, b.y, sqDist, false) : null;
+      const isFarPostLoftCross =
+        passLoft &&
+        p.role !== 'CB' &&
+        Math.abs(p.z) >= 2.9 &&
+        p.x * dir >= dir * (HALF_L - BOX_DEPTH) * dir - 3.6 &&
+        bestMateShot.mate.z * p.z < -0.35 &&
+        (oppGoalX - bestMateShot.mate.x) * dir <= BOX_DEPTH + 4.4;
+      const sqLoftPlan = passLoft
+        ? computeBallisticLoftPass(
+            config.physics.gravity,
+            b.y,
+            sqDist,
+            false,
+            isFarPostLoftCross ? 2.35 : undefined
+          )
+        : null;
       let sqSpeed = sqLoftPlan
         ? sqLoftPlan.speed
         : passStyle === 'SQUARE_CROSS'
@@ -1287,29 +1472,33 @@ function handleBallPossessionDecision(
           ? clamp(sqSpeed * clamp(sqNote.speedAdjustMult ?? 1, 0.90, 1.12), 4.2, 22.5)
           : clamp(sqSpeed * (sqNote.speedAdjustMult ?? 1), 4.8, 24.5);
       }
-      const isDecisivePass = bestMateShot.goalProb >= 0.52 || passStyle === 'SQUARE_CROSS';
+      const isDecisivePass = bestMateShot.goalProb >= 0.52 || passStyle === 'SQUARE_CROSS' || isFarPostLoftCross;
       const sqVy = sqLoftPlan ? sqLoftPlan.vy : passStyle === 'SQUARE_CROSS' ? 0.06 : 0.24;
       notes.startPassEvaluation(p, dir, 'PLAY', clockSec, bestMateShot.mate, passStyle, sqLane, nearestEnemyDist, aimX, aimZ, sqSpeed);
       hooks.kickBall(p, aimX, aimZ, sqSpeed, sqVy, 'pass', 0, bestMateShot.mate, isDecisivePass);
       scheduleGiveAndGoRun(p, bestMateShot.mate, aimX, aimZ, dir, enemies, players, clockSec, runtime);
-      p.lastActionLabel =
-        passStyle === 'SQUARE_CROSS'
+      p.lastActionLabel = isFarPostLoftCross
+        ? 'Tạt bổng cột 2 cho đồng đội đánh đầu!'
+        : passStyle === 'SQUARE_CROSS'
           ? 'Căng ngang sệt mạnh thẳng đồng đội!'
           : 'Chuyền đồng đội tỷ lệ ghi bàn cao hơn!';
       hooks.setFocusSummary(
-        `#${p.number} ${passStyle === 'SQUARE_CROSS' ? 'căng ngang sệt mạnh' : 'chuyền'} thẳng cho #${bestMateShot.mate.number} (${Math.round(bestMateShot.goalProb * 100)}% ăn bàn)`
+        isFarPostLoftCross
+          ? `${p.team === 'home' ? 'Xanh' : 'Đỏ'} #${p.number} tạt bổng cột 2 cho #${bestMateShot.mate.number}`
+          : `#${p.number} ${passStyle === 'SQUARE_CROSS' ? 'căng ngang sệt mạnh' : 'chuyền'} thẳng cho #${bestMateShot.mate.number} (${Math.round(bestMateShot.goalProb * 100)}% ăn bàn)`
       );
       return;
     }
   }
 
+  const gkAdvancingForOneTouch = Boolean(oppGK && oppGKOutDist > 2.25);
   const canOneTouchDecisive =
     runtime.carrierTouchCount === 1 &&
-    isDecisiveIncoming &&
+    (isDecisiveIncoming || gkAdvancingForOneTouch) &&
     !shotBlockedDirectly &&
-    distGoal < 14.5 &&
-    effectiveOwnGoalProb >= 0.38 &&
-    shotEval.laneOpen >= 0.42;
+    distGoal < 14.8 &&
+    effectiveOwnGoalProb >= (isDecisiveIncoming ? 0.34 : 0.42) &&
+    shotEval.laneOpen >= 0.40;
 
   if (
     canOneTouchDecisive ||
@@ -1320,7 +1509,7 @@ function handleBallPossessionDecision(
       shotEval.laneOpen >= 0.50 &&
       distGoal < 17.5)
   ) {
-    const oneTouchFacingLimit = isDecisiveIncoming ? 1.42 : 0.48;
+    const oneTouchFacingLimit = isDecisiveIncoming ? 1.50 : 0.48;
     if (shotFacingErr > oneTouchFacingLimit) {
       performGoalFacingPivot();
       return;
@@ -1331,8 +1520,101 @@ function handleBallPossessionDecision(
     return;
   }
 
+  // Distant shot gate (>=13m): strictly shoot only when a corner achieves >= 65% goal probability (or goal is empty / slider = 0)
+  const longShot65GateBlocked =
+    distGoal >= 13.0 &&
+    config.outfieldAI.dribbleToCloseShotDist > 0 &&
+    !gkWideOpenPunish &&
+    effectiveOwnGoalProb < 0.65 &&
+    shotStyleCheck.bestProb < 0.65;
+
+  // Far-post (cột 2) lofted cross when far/wide & blocked centrally with an open far-post teammate inside box
+  const oppBoxLineForCrossX = dir * (HALF_L - BOX_DEPTH);
+  const inWideCrossPocket =
+    p.role !== 'CB' &&
+    p.x * dir >= oppBoxLineForCrossX * dir - 3.6 &&
+    Math.abs(p.z) >= 2.9 &&
+    distGoal >= 5.2 &&
+    (effectiveOwnGoalProb < 0.65 || shotBlockedDirectly || suppressBlindShot);
+  const farPostCrossMate = inWideCrossPocket
+    ? players
+        .filter(
+          (m) =>
+            m.team === p.team &&
+            m.id !== p.id &&
+            !m.isEjected &&
+            m.role !== 'GK' &&
+            m.z * p.z < -0.35 &&
+            (oppGoalX - m.x) * dir <= BOX_DEPTH + 4.4
+        )
+        .map((m) => {
+          const aimX = clamp(m.x + m.vx * 0.22, -HALF_L + 1.5, HALF_L - 1.5);
+          const aimZ = clamp(m.z + m.vz * 0.22, -HALF_W + 1.4, HALF_W - 1.4);
+          const dCross = dist2D(p.x, p.z, aimX, aimZ);
+          const mEval = evaluateShotChance(m, players, half, config.gkAI.handReachMeters);
+          const loftEval = evaluatePassArrivalAndIntercept(
+            p,
+            m,
+            enemies,
+            aimX,
+            aimZ,
+            10.2,
+            true,
+            b.y,
+            config.physics.gravity,
+            false
+          );
+          return { m, aimX, aimZ, dCross, mEval, loftEval };
+        })
+        .filter(
+          (c) =>
+            c.dCross >= 4.0 &&
+            !c.loftEval.incomingSideMarked &&
+            !c.loftEval.enemyWinsLandingRace &&
+            c.loftEval.landingRaceMarginSec >= -0.04 &&
+            c.loftEval.catchSuccessProb >= 0.46 &&
+            c.mEval.goalProb >= 0.34
+        )
+        .sort((a, c) => c.mEval.goalProb + c.loftEval.catchSuccessProb * 0.5 - (a.mEval.goalProb + a.loftEval.catchSuccessProb * 0.5))[0]
+    : undefined;
+
+  if (farPostCrossMate) {
+    clearGoalTurn();
+    notes.finalizeDribbleOnRelease(p, farPostCrossMate.loftEval.catchSuccessProb, false);
+    const crossPlan = computeBallisticLoftPass(config.physics.gravity, b.y, farPostCrossMate.dCross, false, 2.35);
+    notes.startPassEvaluation(
+      p,
+      dir,
+      'PLAY',
+      clockSec,
+      farPostCrossMate.m,
+      'THROUGH_LOB',
+      farPostCrossMate.loftEval.catchSuccessProb,
+      nearestOutfieldEnemyDist,
+      farPostCrossMate.aimX,
+      farPostCrossMate.aimZ,
+      crossPlan.speed
+    );
+    hooks.kickBall(
+      p,
+      farPostCrossMate.aimX,
+      farPostCrossMate.aimZ,
+      crossPlan.speed,
+      crossPlan.vy,
+      'pass',
+      0,
+      farPostCrossMate.m,
+      true
+    );
+    scheduleGiveAndGoRun(p, farPostCrossMate.m, farPostCrossMate.aimX, farPostCrossMate.aimZ, dir, enemies, players, clockSec, runtime);
+    p.lastActionLabel = 'Tạt bổng cột 2 cho đồng đội đánh đầu!';
+    hooks.setFocusSummary(`${p.team === 'home' ? 'Xanh' : 'Đỏ'} #${p.number} tạt bổng cột 2 cho #${farPostCrossMate.m.number}`);
+    return;
+  }
+
   if (
     !wantsCloseDribble &&
+    !longShot65GateBlocked &&
     !shotBlockedDirectly &&
     !suppressBlindShot &&
     (((effectiveOwnGoalProb >= minShotProb || shotStyleCheck.bestProb >= minShotProb + 0.08) &&
@@ -1360,7 +1642,74 @@ function handleBallPossessionDecision(
   const closeCtrlOffset = clamp(0.35 - dribbleExp * 0.008, 0.27, 0.35);
   const nearBoundary = Math.abs(p.z) > HALF_W - 2.6 || Math.abs(p.x) > HALF_L - 2.6;
 
-  const applyControlledDribbleTouch = (rawYaw: number, desiredSpeed: number, label: string, style: DribbleStyle) => {
+  // Detect exhaustion lockout (no sprint/fast dribble until full stamina), trailing CB/MF, & close-pressing CB/MF
+  const isCarrierExhausted =
+    Boolean(runtime.exhaustedIds?.has(p.id)) || p.stamina <= 0.1;
+  const chasingBehindCbMf = enemies.some(
+    (e) =>
+      (e.role === 'CB' || e.role === 'MF') &&
+      !e.isEjected &&
+      e.stumbleTimer <= 0 &&
+      (p.x - e.x) * dir > 0.25 &&
+      dist2D(p.x, p.z, e.x, e.z) < 5.8
+  );
+  const pressingCbMf = enemies
+    .filter(
+      (e) =>
+        (e.role === 'CB' || e.role === 'MF') &&
+        !e.isEjected &&
+        e.stumbleTimer <= 0 &&
+        dist2D(p.x, p.z, e.x, e.z) < 2.65 &&
+        ((e.x - p.x) * dir >= -0.45 || dist2D(p.x, p.z, e.x, e.z) < 1.35)
+    )
+    .sort((a, c) => dist2D(p.x, p.z, a.x, a.z) - dist2D(p.x, p.z, c.x, c.z))[0];
+
+  // Penalty box edge line ("vạch vôi") = golden FW shooting threshold
+  const oppBoxLineX = dir * (HALF_L - BOX_DEPTH);
+  const beforeOppBoxLine = (oppBoxLineX - p.x) * dir > 0.35;
+
+  // Compute lateral chop away from pressing CB/MF's tackling foot & body toward a safe shooting/passing lane
+  const computeOppositeChopYaw = (marker: PlayerEntity): number => {
+    const footThreat = evaluateEnemyBodyAndFootThreat(marker, oppGoalX, dir);
+    const threatX = marker.x + footThreat.strongFootShadeX * 0.9;
+    const threatZ = marker.z + footThreat.strongFootShadeZ * 0.9;
+    const goalYawBase = Math.atan2(oppGoalX - p.x, 0 - p.z);
+    const toGoalX = Math.sin(goalYawBase);
+    const toGoalZ = Math.cos(goalYawBase);
+    const cross = toGoalX * (threatZ - p.z) - toGoalZ * (threatX - p.x);
+    let awaySign = cross >= 0 ? -1 : 1;
+    if (p.z > HALF_W - 2.6 && awaySign === 1) awaySign = -1;
+    if (p.z < -HALF_W + 2.6 && awaySign === -1) awaySign = 1;
+
+    const candOffsets = [awaySign * 0.78, awaySign * 1.12, awaySign * 0.48, -awaySign * 0.95];
+    let bestYaw = dribbleOpt.yaw;
+    let bestScore = -999;
+    for (const off of candOffsets) {
+      const cy = normalizeAngle(goalYawBase + off);
+      const cx = Math.sin(cy);
+      const cz = Math.cos(cy);
+      const tx = p.x + cx * 1.45;
+      const tz = p.z + cz * 1.45;
+      if (Math.abs(tx) > HALF_L - 1.2 || Math.abs(tz) > HALF_W - 1.2) continue;
+      const dFoot = dist2D(tx, tz, threatX, threatZ);
+      const dAll = minDistToPlayers(tx, tz, enemies, true);
+      const fwdGoal = Math.cos(off) * 0.35;
+      const sc = dAll * 1.1 + dFoot * 0.65 + fwdGoal;
+      if (sc > bestScore) {
+        bestScore = sc;
+        bestYaw = cy;
+      }
+    }
+    return bestYaw;
+  };
+
+  const applyControlledDribbleTouch = (
+    rawYaw: number,
+    desiredSpeed: number,
+    label: string,
+    style: DribbleStyle,
+    isFastDribble = false
+  ) => {
     clearGoalTurn();
     let txYaw = normalizeAngle(rawYaw);
     let dx = Math.sin(txYaw);
@@ -1376,10 +1725,11 @@ function handleBallPossessionDecision(
       dz = Math.cos(txYaw);
     }
     const cappedSpeed = nearBoundary ? Math.min(desiredSpeed, 2.85) : desiredSpeed;
-    const keepCloseX = clamp(p.x + dx * closeCtrlOffset, -HALF_L + 0.9, HALF_L - 0.9);
-    const keepCloseZ = clamp(p.z + dz * closeCtrlOffset, -HALF_W + 0.9, HALF_W - 0.9);
-    b.x = b.x * 0.42 + keepCloseX * 0.58;
-    b.z = b.z * 0.42 + keepCloseZ * 0.58;
+    const touchOffset = isFastDribble ? clamp(closeCtrlOffset + 0.30, 0.56, 0.70) : closeCtrlOffset;
+    const keepCloseX = clamp(p.x + dx * touchOffset, -HALF_L + 0.9, HALF_L - 0.9);
+    const keepCloseZ = clamp(p.z + dz * touchOffset, -HALF_W + 0.9, HALF_W - 0.9);
+    b.x = b.x * (isFastDribble ? 0.28 : 0.42) + keepCloseX * (isFastDribble ? 0.72 : 0.58);
+    b.z = b.z * (isFastDribble ? 0.28 : 0.42) + keepCloseZ * (isFastDribble ? 0.72 : 0.58);
     b.vx = dx * cappedSpeed;
     b.vz = dz * cappedSpeed;
     b.vy = 0;
@@ -1388,18 +1738,72 @@ function handleBallPossessionDecision(
     b.isFootPass = false;
     p.targetYaw = txYaw;
     p.yaw = moveAngleToward(p.yaw, txYaw, 0.72);
-    p.cooldown = 0.14;
+    p.cooldown = isFastDribble ? 0.19 : 0.14;
     p.animState = 'dribble';
     p.lastActionLabel = label;
+    if (isFastDribble) {
+      runtime.fastDribbleUntilById ??= {};
+      runtime.fastDribbleUntilById[p.id] = clockSec + 0.28;
+      p.stamina = clamp(p.stamina - 3.5 * dt, 0, 100);
+    }
     notes.beginOrContinueDribble(p, 'PLAY', clockSec, style, dribbleOpt.situation, curBestLane, dribbleOpt.bestFutureLane);
   };
 
-  if (wantsCloseDribble) {
-    const closeAimZ = clamp(-p.z * 0.35, -GOAL_WIDTH * 0.3, GOAL_WIDTH * 0.3);
-    const goalBreakYaw = Math.atan2(oppGoalX - p.x, closeAimZ - p.z);
+  // Wing fast-dribble advance when far (>=10.2m), central lane blocked or <65% shot chance, and wide sideline lane is clear
+  const wingSign = Math.abs(p.z) > 0.6 ? Math.sign(p.z) : 1;
+  const wingTargetZ = wingSign * clamp(Math.max(Math.abs(p.z), 4.4), 4.2, HALF_W - 1.5);
+  const wingTargetX = clamp(oppBoxLineX - dir * 1.4, -HALF_L + 2.0, HALF_L - 2.0);
+  const wingAdvanceYaw = Math.atan2(wingTargetX - p.x, wingTargetZ - p.z);
+  const wingClear = minDistToPlayers(
+    p.x + Math.sin(wingAdvanceYaw) * 1.6,
+    p.z + Math.cos(wingAdvanceYaw) * 1.6,
+    enemies,
+    true
+  );
+  const hasImmediateThroughPass = Boolean(
+    bestPass &&
+      bestPass.isThrough &&
+      bestPassEffectiveLane >= 0.54 &&
+      bestPass.mateSpace >= 1.95 &&
+      bestPass.forwardGain > 0.14
+  );
+  const canWingFastDribble = Boolean(
+    !isCarrierExhausted &&
+      p.stamina > 8 &&
+      p.role !== 'CB' &&
+      !nearBoundary &&
+      !hasImmediateThroughPass &&
+      distGoal >= 10.2 &&
+      (p.x * dir >= 0.5 || Math.abs(p.z) >= 2.6) &&
+      (nearestOutfieldEnemyDist >= config.outfieldAI.dribbleUnmarkedDist * 0.55 ||
+        shotBlockedDirectly ||
+        Math.abs(p.z) >= 2.8) &&
+      (!frontPathClear || effectiveOwnGoalProb < 0.65) &&
+      (shotBlockedDirectly || nearestOutfieldEnemyDist < 3.6 || !frontPathClear) &&
+      beforeOppBoxLine &&
+      wingClear >= 2.10
+  );
+
+  // Fast Dribble (+0.26) when trailing enemy CB/MF is detected behind carrier and path toward box line is clear
+  const canFastDribbleTowardBoxLine = Boolean(
+    !isCarrierExhausted &&
+      p.stamina > 8 &&
+      p.role !== 'GK' &&
+      !nearBoundary &&
+      chasingBehindCbMf &&
+      !pressingCbMf &&
+      beforeOppBoxLine &&
+      (frontPathClear || (openDiagonalForwardDribble && preDribbleOpt.clearance >= 1.95))
+  );
+
+  if (wantsCloseDribble || canFastDribbleTowardBoxLine || canWingFastDribble) {
+    const targetBoxZ = canWingFastDribble
+      ? wingTargetZ
+      : clamp(p.z * 0.55, -GOAL_WIDTH * 0.45, GOAL_WIDTH * 0.45);
+    const boxAimX = canWingFastDribble ? wingTargetX : canFastDribbleTowardBoxLine ? oppBoxLineX : oppGoalX;
+    const goalBreakYaw = Math.atan2(boxAimX - p.x, targetBoxZ - p.z);
     const yawDiff = normalizeAngle(dribbleOpt.yaw - goalBreakYaw);
 
-    // Check whether an enemy is standing or closing along the direct goal-break corridor so we never dribble head-down into them
     let directGoalBreakClearance = 99;
     const gbDirX = Math.sin(goalBreakYaw);
     const gbDirZ = Math.cos(goalBreakYaw);
@@ -1428,11 +1832,21 @@ function handleBallPossessionDecision(
       : avoidBreakthrough
         ? dribbleOpt.dribbleStyle
         : 'ATTACK_BREAKTHROUGH';
+    const baseCloseSpeed = clamp(3.75 + (useGoalBreakLane ? dribbleOpt.clearance : Math.max(dribbleOpt.clearance, 1.5)) * 0.1, 3.75, 4.05);
+    const useFastBurst = (canFastDribbleTowardBoxLine || canWingFastDribble) && directGoalBreakClearance >= 1.75;
+    const finalCloseSpeed = useFastBurst ? clamp(baseCloseSpeed * 1.26, 4.72, 5.15) : baseCloseSpeed;
     applyControlledDribbleTouch(
       advanceYaw,
-      clamp(3.75 + (useGoalBreakLane ? dribbleOpt.clearance : Math.max(dribbleOpt.clearance, 1.5)) * 0.1, 3.75, 4.3),
-      useGoalBreakLane ? 'Phía trước thoáng — rê tiến gần khung thành dễ sút!' : 'Rê né đối thủ tìm khoảng trống dứt điểm!',
-      closeStyle
+      finalCloseSpeed,
+      canWingFastDribble && useFastBurst
+        ? 'Rê bóng nhanh theo đường biên chuẩn bị tạt cột 2!'
+        : useFastBurst
+          ? 'Rê bóng nhanh vượt CB/MF — rê tiến gần khung thành tới vạch 16m50!'
+          : useGoalBreakLane
+            ? 'Phía trước thoáng — rê tiến gần khung thành dễ sút!'
+            : 'Rê né đối thủ tìm khoảng trống dứt điểm!',
+      closeStyle,
+      useFastBurst
     );
     return;
   }
@@ -1479,9 +1893,18 @@ function handleBallPossessionDecision(
           dribbleOpt.clearance >= 2.15 &&
           Math.sin(dribbleOpt.yaw) * dir >= 0.35
       );
+      const canChopOppositeCbMf = Boolean(
+        pressingCbMf &&
+          !nearBoundary &&
+          (p.role === 'FW_L' || p.role === 'FW_R') &&
+          p.x * dir > 0 &&
+          dribbleOpt.clearance >= 1.45 &&
+          (!safeBackMate || minDistToPlayers(safeBackMate.player.x, safeBackMate.player.z, enemies, true) < 2.6 || dribbleOpt.clearance >= 1.68)
+      );
       const mustUseBackPass = Boolean(
         prefersBackShieldNote ||
-          (nearestOutfieldEnemyDist < 2.15 &&
+          (!canChopOppositeCbMf &&
+            nearestOutfieldEnemyDist < 2.15 &&
             dribbleOpt.clearance < 2.05 &&
             (!bestPass || bestPass.forwardGain <= -0.02 || bestPassEffectiveLane < 0.56))
       );
@@ -1524,6 +1947,7 @@ function handleBallPossessionDecision(
         safeBackMate &&
         mustUseBackPass &&
         !canDribblePastFrontPressure &&
+        !canChopOppositeCbMf &&
         (prefersBackShieldNote || !bestPass || bestPassEffectiveLane < 0.64) &&
         !(backNote?.avoidStyles.includes('BACK_SHIELD_PASS') && backNote.activeStyle !== 'BACK_SHIELD_PASS' && bestPass && bestPassEffectiveLane >= 0.52)
       ) {
@@ -1552,7 +1976,13 @@ function handleBallPossessionDecision(
       }
 
       if ((!bestPass || bestPassEffectiveLane < 0.60) && (dribbleOpt.clearance < 2.4 || nearBoundary)) {
-        const pullYaw = nearBoundary || dribbleOpt.clearance > 1.75 ? dribbleOpt.yaw : safeShieldYaw;
+        const pullYaw = nearBoundary
+          ? dribbleOpt.yaw
+          : pressingCbMf
+            ? computeOppositeChopYaw(pressingCbMf)
+            : dribbleOpt.clearance > 1.75
+              ? dribbleOpt.yaw
+              : safeShieldYaw;
         // Active carrier shoulder-shielding resistance when enemy closes within 1.55m
         if (nearestOutfieldEnemyDist < 1.55) {
           const carrierPower = p.heightScale * 0.72 + (p.stamina / 100) * 0.28;
@@ -1571,12 +2001,14 @@ function handleBallPossessionDecision(
           : 'ESCAPE_CHOP';
         applyControlledDribbleTouch(
           pullYaw,
-          3.35,
+          pressingCbMf ? 3.55 : 3.35,
           nearBoundary
             ? 'Bị ép biên — gặt bóng vào trong tìm đồng đội!'
-            : nearestOutfieldEnemyDist < 1.55
-              ? 'Che thân tì đè giữ bóng tìm hướng thoát!'
-              : 'Gặt bóng né áp sát tìm hướng an toàn',
+            : pressingCbMf
+              ? 'Rê TB — gặt bóng né chân CB/MF tìm góc sút/chuyền!'
+              : nearestOutfieldEnemyDist < 1.55
+                ? 'Che thân tì đè giữ bóng tìm hướng thoát!'
+                : 'Gặt bóng né áp sát tìm hướng an toàn',
           shieldDribbleStyle
         );
         return;
@@ -1635,25 +2067,31 @@ function handleBallPossessionDecision(
     canOpenAdvanceInsteadOfBackPass ||
     (passBlockedNeedsDribble && dribbleOpt.clearance > 1.35)
   ) {
-    const touchSpeed = clamp(3.35 + dribbleOpt.clearance * 0.12, 3.35, 4.05);
+    const chopAgainstCbMf = Boolean(pressingCbMf && !nearBoundary);
+    const chosenYaw = chopAgainstCbMf && pressingCbMf ? computeOppositeChopYaw(pressingCbMf) : dribbleOpt.yaw;
+    const touchSpeed = chopAgainstCbMf
+      ? 3.55
+      : clamp(3.35 + dribbleOpt.clearance * 0.12, 3.35, 4.05);
     const label = nearBoundary
       ? 'Gặt bóng vào trong tránh biên'
-      : dribbleOpt.dribbleStyle === 'FIND_PASS_SEAM'
-        ? 'Rê bóng mở khe sơ hở để chuyền'
-        : dribbleOpt.dribbleStyle === 'ATTACK_BREAKTHROUGH'
-          ? 'Rê bóng đột phá tìm bàn thắng'
-          : dribbleOpt.dribbleStyle === 'NUTMEG_DRIBBLE'
-            ? 'Rê bóng kỹ thuật xỏ háng qua người'
-            : dribbleOpt.dribbleStyle === 'ESCAPE_CHOP'
-              ? 'Gặt bóng né áp sát giữ an toàn'
-              : 'Rê bóng tìm khoảng trống toàn sân';
+      : chopAgainstCbMf
+        ? 'Rê TB — gặt bóng né chân CB/MF tìm góc sút/chuyền!'
+        : dribbleOpt.dribbleStyle === 'FIND_PASS_SEAM'
+          ? 'Rê bóng mở khe sơ hở để chuyền'
+          : dribbleOpt.dribbleStyle === 'ATTACK_BREAKTHROUGH'
+            ? 'Rê bóng đột phá tìm bàn thắng'
+            : dribbleOpt.dribbleStyle === 'NUTMEG_DRIBBLE'
+              ? 'Rê bóng kỹ thuật xỏ háng qua người'
+              : dribbleOpt.dribbleStyle === 'ESCAPE_CHOP'
+                ? 'Gặt bóng né áp sát giữ an toàn'
+                : 'Rê bóng tìm khoảng trống toàn sân';
     const escapeBlocked =
-      nearBoundary &&
+      (nearBoundary || chopAgainstCbMf) &&
       dribbleNote?.avoidStyles.includes('ESCAPE_CHOP') &&
       dribbleNote.activeStyle !== 'ESCAPE_CHOP';
     const chosenOpenDribbleStyle: DribbleStyle =
-      nearBoundary && !escapeBlocked ? 'ESCAPE_CHOP' : dribbleOpt.dribbleStyle;
-    applyControlledDribbleTouch(dribbleOpt.yaw, touchSpeed, label, chosenOpenDribbleStyle);
+      (nearBoundary || chopAgainstCbMf) && !escapeBlocked ? 'ESCAPE_CHOP' : dribbleOpt.dribbleStyle;
+    applyControlledDribbleTouch(chosenYaw, touchSpeed, label, chosenOpenDribbleStyle);
     return;
   }
 
@@ -1908,11 +2346,47 @@ export function updateOutfieldAI(
       b.vy >= 4.4 ||
       (Boolean(b.passTargetId) && b.passProtectTimer > 0.35 && !isChosenReceiver && b.y > 2.02);
     const distGoalAerial = dist2D(p.x, p.z, oppGoalX, 0);
+    const NEAR_BOX_HEADER_MAX_DIST = BOX_DEPTH + 3.6; // Inside box or just outside box line (~8.3m)
 
     const enemyContestDist = Math.min(nearestEnemyDist, enemyClosestToBallDist);
     const isPressuredAerial = enemyContestDist < 2.20;
     const isStandingOpenAerial = enemyContestDist >= 1.80;
     const isVeryOpenAerial = enemyContestDist >= 2.35 && ballSpeed2D < 17.5;
+
+    // New Chest-to-Feet Control: incoming kicked or headed pass when space ahead toward GK is clear & enemy CB/MF is behind or unblocking ahead
+    const incomingFriendlyPass = b.lastTouchTeam === p.team && b.lastTouchPlayerId !== p.id;
+    const frontOpenForChest = !enemies.some(
+      (e) =>
+        e.role !== 'GK' &&
+        e.stumbleTimer <= 0 &&
+        (e.x - p.x) * dir > -0.15 &&
+        dist2D(e.x, e.z, p.x + dir * 1.55, p.z) < 1.75
+    );
+    const enemyBehindCbMf = enemies.some(
+      (e) =>
+        (e.role === 'CB' || e.role === 'MF') &&
+        (p.x - e.x) * dir > 0.12 &&
+        dist2D(p.x, p.z, e.x, e.z) < 7.5
+    );
+    const gkSpaceOpen = !oppGK || dist2D(p.x, p.z, oppGK.x, oppGK.z) >= 2.6;
+    const isLowFirstTouchControl = Boolean(
+      p.stumbleTimer <= 0 &&
+        b.vy < 4.8 &&
+        isChosenReceiver &&
+        b.y >= 0.42 &&
+        b.y < 1.05
+    );
+    const canChestControlToFeet = Boolean(
+      p.stumbleTimer <= 0 &&
+        b.vy < 4.8 &&
+        b.y >= 1.05 &&
+        b.y <= 1.88 * p.heightScale &&
+        (incomingFriendlyPass || isVeryOpenAerial) &&
+        frontOpenForChest &&
+        gkSpaceOpen &&
+        enemyContestDist >= 1.65 &&
+        (enemyBehindCbMf || enemyContestDist >= 1.80)
+    );
 
     if (!overheadFlightBlocked && b.y >= 1.15 && b.y <= 2.28 * p.heightScale && p.headerCooldown <= 0 && (nearestEnemyDist < 2.8 || distBall < 1.25)) {
       const headerShotEval = evaluateShotChance(p, players, half, config.gkAI.handReachMeters);
@@ -1930,7 +2404,16 @@ export function updateOutfieldAI(
         : 0;
       const effectiveHeaderGoalProb = clamp(headerShotEval.goalProb + headerPriorityAdj, 0, 0.96);
 
-      // Forehead 3D contact quality: clean strike inside forehead-to-jump envelope vs stretched/awkward reach
+      // Wide-open / genuinely empty net immediate strong header override even beyond normal box line
+      const gkEmptyNetHeader = Boolean(
+        !oppGK ||
+          (headerShotEval.laneOpen >= 0.54 &&
+            distGoalAerial <= 14.5 &&
+            (dist2D(oppGK.x, oppGK.z, oppGoalX, 0) > 3.0 || Math.abs(oppGK.z) > GOAL_WIDTH * 0.44))
+      );
+      const inBoxHeaderZone = distGoalAerial <= NEAR_BOX_HEADER_MAX_DIST || gkEmptyNetHeader;
+
+      // Forehead 3D contact quality
       const minCleanHeadY = p.y + 1.46 * p.heightScale;
       const maxCleanHeadY = p.y + (p.y < 0.08 ? 2.08 : 1.72) * p.heightScale;
       const headErrY = b.y < minCleanHeadY ? minCleanHeadY - b.y : b.y > maxCleanHeadY ? b.y - maxCleanHeadY : 0;
@@ -1981,53 +2464,47 @@ export function updateOutfieldAI(
 
       const oppGKRushedDist = oppGK ? Math.abs(oppGoalX - oppGK.x) : 0;
       const isHeaderLob =
-        b.y >= 1.78 * p.heightScale ||
-        Boolean(oppGK && oppGKRushedDist > 2.6 && distGoalAerial < 13.8 && effectiveHeaderGoalProb < 0.68);
+        !gkEmptyNetHeader &&
+        (b.y >= 1.78 * p.heightScale ||
+          Boolean(oppGK && oppGKRushedDist > 2.6 && distGoalAerial <= NEAR_BOX_HEADER_MAX_DIST && effectiveHeaderGoalProb < 0.68));
       const canHeaderScore =
+        inBoxHeaderZone &&
         headerFacingErr <= 1.25 &&
-        distGoalAerial < (isHeaderLob ? 13.8 : 12.2) &&
         headerShotEval.laneOpen >= 0.35 &&
-        (effectiveHeaderGoalProb >= 0.34 ||
+        (gkEmptyNetHeader ||
+          effectiveHeaderGoalProb >= 0.34 ||
           isHeaderLob ||
           isHighestGoalProbInTeam ||
-          (distGoalAerial < 9.2 && headerShotEval.laneOpen >= 0.42));
+          (distGoalAerial <= NEAR_BOX_HEADER_MAX_DIST && headerShotEval.laneOpen >= 0.42));
 
-      // Header pass to higher/highest-scoring mate ONLY when pressured/far/failing own header chance (never when wide open near goal or top scorer)
       const shouldYieldHeaderPassToBetterScorer = Boolean(
         bestHeaderGoalMate &&
-          (isPressuredAerial || !isVeryOpenAerial || b.y > 1.88 * p.heightScale || hasHeaderFailPenalty) &&
-          (isPressuredAerial || distGoalAerial >= 9.2 || effectiveHeaderGoalProb < 0.36 || hasHeaderFailPenalty) &&
-          (!isHighestGoalProbInTeam || hasHeaderFailPenalty) &&
+          !gkEmptyNetHeader &&
+          (isPressuredAerial || !isVeryOpenAerial || b.y > 1.88 * p.heightScale || hasHeaderFailPenalty || !inBoxHeaderZone) &&
+          (isPressuredAerial || !inBoxHeaderZone || effectiveHeaderGoalProb < 0.36 || hasHeaderFailPenalty) &&
+          (!isHighestGoalProbInTeam || hasHeaderFailPenalty || !inBoxHeaderZone) &&
           !(effectiveHeaderGoalProb >= 0.65 && distGoalAerial < 7.0 && headerShotEval.laneOpen >= 0.55) &&
           (effectiveHeaderGoalProb > 0.30 || bestHeaderGoalMate.goalProb >= 0.42) &&
           bestHeaderGoalMate.goalProb > ownHeaderProbForCompare + (isPressuredAerial || hasHeaderFailPenalty ? 0.03 : 0.08)
       );
 
-      // Direct header finishing when close to goal, standing open in prime range, lobbing GK, or holding team's highest scoring prob
-      const primeCloseHeader = distGoalAerial < 9.5;
-      const standingOpenHeader =
-        isStandingOpenAerial &&
-        distGoalAerial < 10.8 &&
-        (!isVeryOpenAerial || effectiveHeaderGoalProb >= 0.44 || isHighestGoalProbInTeam || b.y >= 1.66 * p.heightScale);
-      const topScorerHeader =
-        isHighestGoalProbInTeam &&
-        distGoalAerial < 12.0 &&
-        headerFacingErr <= 1.05 &&
-        (!isVeryOpenAerial || effectiveHeaderGoalProb >= 0.40 || b.y >= 1.66 * p.heightScale);
-      const lobHeaderFinish =
-        isHeaderLob && (isStandingOpenAerial || distGoalAerial < 11.2 || effectiveHeaderGoalProb >= 0.32);
+      // Box-only direct header finishing (or empty net immediate strong header); prefer chest control if ball at chest & far outside box
+      const primeCloseHeader = distGoalAerial <= NEAR_BOX_HEADER_MAX_DIST;
+      const standingOpenHeader = isStandingOpenAerial && inBoxHeaderZone;
+      const topScorerHeader = isHighestGoalProbInTeam && inBoxHeaderZone && headerFacingErr <= 1.05;
       const shouldHeaderGoalNow =
         canHeaderScore &&
         !shouldYieldHeaderPassToBetterScorer &&
-        (primeCloseHeader || standingOpenHeader || topScorerHeader || lobHeaderFinish);
+        (gkEmptyNetHeader || primeCloseHeader || standingOpenHeader || topScorerHeader);
 
       if (shouldHeaderGoalNow) {
         hooks.onBallTouched(p);
         p.headerCooldown = config.outfieldAI.headerCooldownSec;
+        if (p.role !== 'GK') p.stamina = clamp(p.stamina - 1.8, 0, 100);
         p.targetYaw = headerAimYaw;
         p.yaw = moveAngleToward(p.yaw, headerAimYaw, 0.22);
 
-        const headerMode: HeaderMode = isHeaderLob ? 'HEADER_LOB' : 'HEADER_POWER';
+        const headerMode: HeaderMode = gkEmptyNetHeader ? 'HEADER_POWER' : isHeaderLob ? 'HEADER_LOB' : 'HEADER_POWER';
         const headerJitter =
           (isStretchingHeader ? 1.18 : 0.48) * clamp(1 - headerExp * 0.04, 0.45, 1.0);
         const postRangeFrac = isStretchingHeader ? 0.56 : 0.45;
@@ -2053,12 +2530,11 @@ export function updateOutfieldAI(
             GOAL_HEIGHT + (isStretchingHeader ? 0.16 : -0.10)
           );
         } else {
-          // HEADER_POWER: close to GK or golden gap -> sharp downward/straight power header
-          const wantsDownwardPower = distGoalAerial < 8.5 && headerShotEval.heightZone !== 'TOP_A';
+          const wantsDownwardPower = distGoalAerial < 8.5 && headerShotEval.heightZone !== 'TOP_A' && !gkEmptyNetHeader;
           hTier = isStretchingHeader ? 'MEDIUM' : 'HIGH';
           hSpeed = isStretchingHeader
             ? config.physics.mediumShotSpeed * 0.86
-            : config.physics.highShotSpeed * (0.82 + headContactQuality * 0.12);
+            : config.physics.highShotSpeed * (0.86 + headContactQuality * 0.14);
           targetY = wantsDownwardPower
             ? 0.24 + rng() * 0.24 + (isStretchingHeader ? (rng() - 0.5) * 0.45 : 0)
             : headerShotEval.heightZone === 'LOW'
@@ -2095,38 +2571,37 @@ export function updateOutfieldAI(
         p.actionDuration = 0.36;
         p.actionTimer = 0.36;
         p.cooldown = 0.44;
-        p.lastActionLabel = isStretchingHeader
-          ? 'Với đầu — đánh đầu chệch khung!'
-          : headerMode === 'HEADER_LOB'
-            ? 'Đánh đầu cao qua đầu thủ môn!'
-            : 'Đánh đầu mạnh uy lực!';
+        p.lastActionLabel = gkEmptyNetHeader
+          ? 'Khung thành trống — đánh đầu mạnh ghi bàn!'
+          : isStretchingHeader
+            ? 'Với đầu — đánh đầu chệch khung!'
+            : headerMode === 'HEADER_LOB'
+              ? 'Đánh đầu cao qua đầu thủ môn!'
+              : 'Đánh đầu mạnh trong vòng cấm!';
         hooks.setFocusSummary(
           `${p.team === 'home' ? 'Xanh' : 'Đỏ'} #${p.number} ${
-            headerMode === 'HEADER_LOB' ? 'đánh đầu cao bổng' : 'đánh đầu mạnh'
+            gkEmptyNetHeader
+              ? 'đánh đầu mạnh vào khung thành trống!'
+              : headerMode === 'HEADER_LOB'
+                ? 'đánh đầu cao bổng'
+                : 'đánh đầu mạnh'
           } hướng ${headerShotEval.bestCornerLabel}!`
         );
         return;
       }
 
-      // Very open receiver with no pressing defender: bring aerial ball down to feet & dribble instead of blind header-passing
-      const canControlAerialToFeet =
-        isVeryOpenAerial &&
-        !shouldYieldHeaderPassToBetterScorer &&
-        b.vy < 4.5 &&
-        b.y <= 1.88 * p.heightScale &&
-        p.stumbleTimer <= 0 &&
-        (isChosenReceiver || b.passTargetId === null || b.passProtectTimer <= 0.1);
-
-      if (!canControlAerialToFeet) {
+      if (!canChestControlToFeet || (hasHeaderFailPenalty && shouldYieldHeaderPassToBetterScorer)) {
         if (
           shouldYieldHeaderPassToBetterScorer ||
           (bestHeaderGoalMate &&
-            (isPressuredAerial || distGoalAerial >= 9.2) &&
+            bestHeaderGoalMate.laneOpen >= 0.52 &&
+            (isPressuredAerial || !inBoxHeaderZone) &&
             (effectiveHeaderGoalProb > 0.30 || bestHeaderGoalMate.goalProb >= 0.42))
         ) {
           if (bestHeaderGoalMate) {
             hooks.onBallTouched(p);
             p.headerCooldown = config.outfieldAI.headerCooldownSec;
+            if (p.role !== 'GK') p.stamina = clamp(p.stamina - 1.8, 0, 100);
             p.vy = 4.35;
             p.y = Math.max(p.y, 0.08);
             const aimX = clamp(
@@ -2185,10 +2660,11 @@ export function updateOutfieldAI(
 
         if (
           safeOpenHeaderMate &&
-          (isPressuredAerial || effectiveHeaderGoalProb <= 0.30 || b.y > 1.88 * p.heightScale || !isChosenReceiver)
+          (isPressuredAerial || effectiveHeaderGoalProb <= 0.30 || b.y > 1.88 * p.heightScale || !isChosenReceiver || !inBoxHeaderZone)
         ) {
           hooks.onBallTouched(p);
           p.headerCooldown = config.outfieldAI.headerCooldownSec;
+          if (p.role !== 'GK') p.stamina = clamp(p.stamina - 1.8, 0, 100);
           p.vy = 4.25;
           p.y = Math.max(p.y, 0.08);
           p.animState = 'header';
@@ -2231,39 +2707,46 @@ export function updateOutfieldAI(
           return;
         }
 
-        if (isPressuredAerial || !isChosenReceiver || b.y > 1.88 * p.heightScale) {
+        // Trapped ("bí") on aerial ball: never head far forward toward opponent goal/GK — head back safely to teammate or clear wide from own box
+        if (isPressuredAerial || !isChosenReceiver || b.y > 1.88 * p.heightScale || !inBoxHeaderZone) {
           hooks.onBallTouched(p);
           p.headerCooldown = config.outfieldAI.headerCooldownSec;
+          if (p.role !== 'GK') p.stamina = clamp(p.stamina - 1.8, 0, 100);
           p.vy = 4.25;
           p.y = Math.max(p.y, 0.08);
           p.animState = 'header';
           p.actionDuration = 0.32;
           p.actionTimer = 0.32;
           p.cooldown = 0.45;
-          const clearX = clamp(p.x + dir * 11, -HALF_L + 2.0, HALF_L - 2.0);
-          const clearZ = clamp(p.z * 0.4 + (rng() - 0.5) * 4.5, -HALF_W + 2.2, HALF_W - 2.2);
-          hooks.kickBall(p, clearX, clearZ, 12.2, 4.0, 'header', 0);
-          p.lastActionLabel = 'Đánh đầu phá bóng';
+          const inOwnDefBox = (p.x - ownGoalX) * dir < BOX_DEPTH + 2.2;
+          const backMate = !inOwnDefBox
+            ? findSafeBackPassTarget(p, enemies, players, half, config.physics.turfFriction, notes, nearestEnemyDist)
+            : null;
+          if (backMate) {
+            const aimX = clamp(backMate.player.x, -HALF_L + 1.5, HALF_L - 1.5);
+            const aimZ = clamp(backMate.player.z, -HALF_W + 1.5, HALF_W - 1.5);
+            hooks.kickBall(p, aimX, aimZ, 8.6, 1.6, 'header', 0, backMate.player);
+            p.lastActionLabel = 'Bị kèm bí — đánh đầu chuyền về an toàn!';
+          } else if (inOwnDefBox) {
+            const clearX = clamp(p.x + dir * 8.5, -HALF_L + 2.0, HALF_L - 2.0);
+            const sideSign = p.z >= 0 ? 1 : -1;
+            const clearZ = clamp(sideSign * (HALF_W - 1.8), -HALF_W + 1.6, HALF_W - 1.6);
+            hooks.kickBall(p, clearX, clearZ, 11.4, 3.6, 'header', 0);
+            p.lastActionLabel = 'Đánh đầu phá bóng ra biên an toàn';
+          } else {
+            const backX = clamp(p.x - dir * 5.2, -HALF_L + 2.2, HALF_L - 2.2);
+            const backZ = clamp(p.z * 0.5, -HALF_W + 2.0, HALF_W - 2.0);
+            hooks.kickBall(p, backX, backZ, 8.2, 1.8, 'header', 0);
+            p.lastActionLabel = 'Bị ép bí — đánh đầu lùi giữ bóng!';
+          }
           return;
         }
       }
     }
 
-    if (
-      ((isChosenReceiver && b.y >= 0.42 && b.y <= 1.75 * p.heightScale) ||
-        (isVeryOpenAerial &&
-          b.y >= 1.15 &&
-          b.y <= 1.88 * p.heightScale &&
-          (isChosenReceiver || b.passTargetId === null || b.passProtectTimer <= 0.1))) &&
-      b.vy < 4.8 &&
-      p.stumbleTimer <= 0
-    ) {
+    if (canChestControlToFeet || isLowFirstTouchControl) {
       hooks.onBallTouched(p);
-      const canDirectionalFirstTouch =
-        dist2D(p.x, p.z, oppGoalX, 0) < 16.5 &&
-        nearestOutfieldEnemyDist >= 2.0 &&
-        (isFrontPathClearToGoal(p, enemies, oppGoalX, dir) || nearestOutfieldEnemyDist >= 2.8);
-      if (canDirectionalFirstTouch) {
+      if (isLowFirstTouchControl && frontOpenForChest && enemyContestDist >= 1.75 && dist2D(p.x, p.z, oppGoalX, 0) < 18.5) {
         const pushYaw = Math.atan2(oppGoalX - p.x, clamp(-p.z * 0.25, -GOAL_WIDTH * 0.3, GOAL_WIDTH * 0.3) - p.z);
         b.vx = Math.sin(pushYaw) * 2.85;
         b.vz = Math.cos(pushYaw) * 2.85;
@@ -2271,13 +2754,21 @@ export function updateOutfieldAI(
         p.targetYaw = pushYaw;
         p.yaw = moveAngleToward(p.yaw, pushYaw, 0.55);
         p.lastActionLabel = 'Bước 1 chạm mở bóng hướng khung thành!';
+      } else if (canChestControlToFeet && frontOpenForChest && (enemyBehindCbMf || enemyContestDist >= 1.80) && dist2D(p.x, p.z, oppGoalX, 0) < 18.5) {
+        const pushYaw = Math.atan2(oppGoalX - p.x, clamp(-p.z * 0.25, -GOAL_WIDTH * 0.3, GOAL_WIDTH * 0.3) - p.z);
+        b.vx = Math.sin(pushYaw) * 2.75;
+        b.vz = Math.cos(pushYaw) * 2.75;
+        b.vy = -1.3;
+        p.targetYaw = pushYaw;
+        p.yaw = moveAngleToward(p.yaw, pushYaw, 0.55);
+        p.lastActionLabel = 'Đỡ ngực xuống chân thoát pressing hướng GK!';
       } else {
         b.vx *= 0.20;
         b.vz *= 0.20;
         b.vy = -1.5;
-        p.lastActionLabel = b.y >= 1.15 ? 'Đỡ bóng bổng xuống chân tìm cơ hội!' : 'Đỡ gọn bóng chuyền!';
+        p.lastActionLabel = isLowFirstTouchControl ? 'Đỡ bóng 1 chạm gọn xuống chân!' : 'Đỡ ngực xuống chân giữ bóng!';
       }
-      b.y = Math.min(b.y, 0.54);
+      b.y = Math.min(b.y, 0.42);
       b.lastTouchTeam = p.team;
       b.lastTouchPlayerId = p.id;
       b.isFootPass = false;
@@ -2286,26 +2777,11 @@ export function updateOutfieldAI(
       b.isDecisiveAssist = false;
       p.cooldown = 0.16;
       p.animState = 'dribble';
-      hooks.setFocusSummary(`${p.team === 'home' ? 'Xanh' : 'Đỏ'} #${p.number} khống chế gọn bóng xuống chân`);
-      return;
-    }
-
-    if (b.y >= 0.65 && b.y < 1.18 && b.vy < 4.5 && (nearestEnemyDist > 1.3 || p.headerCooldown > 0)) {
-      hooks.onBallTouched(p);
-      b.vx *= 0.24;
-      b.vz *= 0.24;
-      b.vy = -1.6;
-      b.y = Math.min(b.y, 0.72);
-      b.lastTouchTeam = p.team;
-      b.lastTouchPlayerId = p.id;
-      b.isFootPass = false;
-      b.passTargetId = null;
-      b.passProtectTimer = 0;
-      b.isDecisiveAssist = false;
-      p.cooldown = 0.20;
-      p.animState = 'dribble';
-      p.lastActionLabel = 'Đỡ bóng xuống chân';
-      hooks.setFocusSummary(`${p.team === 'home' ? 'Xanh' : 'Đỏ'} #${p.number} bắt bóng xuống chân`);
+      hooks.setFocusSummary(
+        isLowFirstTouchControl
+          ? `${p.team === 'home' ? 'Xanh' : 'Đỏ'} #${p.number} đỡ 1 chạm mở bóng mượt mà`
+          : `${p.team === 'home' ? 'Xanh' : 'Đỏ'} #${p.number} đỡ ngực xuống chân mượt mà`
+      );
       return;
     }
   }
@@ -2435,7 +2911,7 @@ export function updateOutfieldAI(
       (footReachedBall || closeEnough) &&
       (!enemyControlsBallAtFeet || strideTouch.dist <= b.radius + 0.26)
     ) {
-      handleBallPossessionDecision(p, players, b, half, clockSec, config, notes, runtime, nearestEnemy, nearestEnemyDist, hooks, rng);
+      handleBallPossessionDecision(p, players, b, half, clockSec, dt, config, notes, runtime, nearestEnemy, nearestEnemyDist, hooks, rng);
       return;
     }
   }
@@ -2921,33 +3397,93 @@ export function updateOutfieldAI(
     delete runtime.goalTurnState[p.id];
   }
 
-  // Selective Sprinting & Stamina Conservation:
-  // Conserve sprint bursts for urgent threats/loose balls/1-2 runs; tired players (< 42%) pace off-ball runs
-  if (!isUrgentSprintEligible) {
+  // Track stamina exhaustion lockout: once depleted (<= 0.1), cannot sprint or fast-dribble until full (100)
+  runtime.exhaustedIds ??= new Set<string>();
+  if (p.stamina <= 0.1) {
+    p.stamina = 0;
+    runtime.exhaustedIds.add(p.id);
+  } else if (runtime.exhaustedIds.has(p.id) && p.stamina >= 99.5) {
+    p.stamina = 100;
+    runtime.exhaustedIds.delete(p.id);
+  }
+  const isExhausted = runtime.exhaustedIds.has(p.id);
+
+  // Check whether player just knocked the ball ahead in Fast Dribble (+0.26 max)
+  const isChasingFastDribble = Boolean(
+    !isExhausted &&
+      p.stamina > 8 &&
+      runtime.fastDribbleUntilById &&
+      clockSec <= runtime.fastDribbleUntilById[p.id] &&
+      b.lastTouchPlayerId === p.id
+  );
+  if (isChasingFastDribble) {
+    isUrgentSprintEligible = true;
+    desiredAnim = 'sprint';
+  }
+
+  // Selective Sprinting, Time-Ramped (+0.30) Off-Ball Burst & Stamina Conservation:
+  // Only push full +0.30 burst when threat/target gap is dangerously large; otherwise use moderate "just enough" burst
+  if (isExhausted || !isUrgentSprintEligible) {
     if (desiredAnim === 'sprint') desiredAnim = 'run';
-    if (p.stamina < 42) {
+    if (isExhausted || p.stamina < 42) {
       moveSpeed = Math.min(moveSpeed, 3.35);
     }
   }
-  if (p.stamina < 18 && desiredAnim === 'sprint') {
+  if ((isExhausted || p.stamina < 18) && desiredAnim === 'sprint') {
     desiredAnim = 'run';
   }
-  const staminaMult = p.stamina < 55 ? clamp(0.82 + (p.stamina / 55) * 0.18, 0.82, 1.0) : 1.0;
-  const effectiveMoveSpeed = moveSpeed * staminaMult;
 
   const d = dist2D(p.x, p.z, moveX, moveZ);
+  runtime.sprintRampById ??= {};
+  const prevRamp = runtime.sprintRampById[p.id] ?? 0;
+  let targetBurstFactor = 0;
+  if (!isExhausted && isUrgentSprintEligible && !holdWaitMode && d > 0.45) {
+    if (isChasingFastDribble) {
+      targetBurstFactor = 0.26 / 0.30; // normalized so +0.30 * (0.26/0.30) = +0.26 fast dribble speed
+    } else {
+      const threatGap =
+        !teamHasBall && carrierTarget
+          ? Math.max(d, dist2D(p.x, p.z, carrierTarget.x, carrierTarget.z))
+          : d;
+      const isDangerouslyFar = threatGap >= 4.4 || (p.x - b.x) * dir < -4.2 || distBall >= 4.8;
+      targetBurstFactor = isDangerouslyFar ? 1.0 : clamp((threatGap - 1.5) / 2.9 * 0.52, 0.20, 0.52);
+    }
+  }
+  const rampRate = targetBurstFactor > prevRamp ? dt / 1.05 : dt / 0.42;
+  const nextRamp = isExhausted
+    ? 0
+    : targetBurstFactor > prevRamp
+      ? Math.min(targetBurstFactor, prevRamp + rampRate)
+      : Math.max(targetBurstFactor, prevRamp - rampRate);
+  runtime.sprintRampById[p.id] = clamp(nextRamp, 0, 1);
+
+  const burstSpeedBonus = isExhausted ? 1.0 : 1 + 0.30 * nextRamp;
+  const staminaMult = p.stamina < 55 ? clamp(0.82 + (p.stamina / 55) * 0.18, 0.82, 1.0) : 1.0;
+  const effectiveMoveSpeed = moveSpeed * burstSpeedBonus * staminaMult;
+  if (!isExhausted && !isChasingFastDribble && nextRamp >= 0.45 && d > 1.8 && isUrgentSprintEligible && p.stamina >= 18) {
+    desiredAnim = 'sprint';
+  }
+
   const curSpeed = Math.hypot(p.vx, p.vz);
   const rawDesiredSpeed =
     holdWaitMode || d <= 0.14
       ? 0
       : effectiveMoveSpeed * clamp((d - 0.14) / 1.15, 0.14, 1.0);
   const desiredSpeed = isGoalTurning ? Math.min(rawDesiredSpeed, 2.65) : rawDesiredSpeed;
-  const rate = desiredSpeed > curSpeed ? 7.5 : 5.8;
+
+  // Momentum overrun ("đà dừng quá đà"): at high sprint velocity, sharp cut-backs or sudden halts carry brief realistic skid
+  runtime.prevDesiredDirById ??= {};
+  const hasDir = desiredSpeed > 0.02 && d > 0.02;
+  const nx = hasDir ? (moveX - p.x) / d : 0;
+  const nz = hasDir ? (moveZ - p.z) / d : 0;
+  const dirDot =
+    curSpeed > 0.5 && hasDir ? (p.vx / curSpeed) * nx + (p.vz / curSpeed) * nz : 1;
+  const isSharpReversalOrStop = curSpeed > 4.25 && (!hasDir || desiredSpeed < 1.35 || dirDot < 0.28);
+  const rate = isSharpReversalOrStop ? 2.35 : desiredSpeed > curSpeed ? 7.5 : 5.8;
   const blend = 1 - Math.exp(-rate * dt);
 
-  if (desiredSpeed > 0.02 && d > 0.02) {
-    const nx = (moveX - p.x) / d;
-    const nz = (moveZ - p.z) / d;
+  if (hasDir) {
+    runtime.prevDesiredDirById[p.id] = { x: nx, z: nz };
     p.vx = p.vx + (nx * desiredSpeed - p.vx) * blend;
     p.vz = p.vz + (nz * desiredSpeed - p.vz) * blend;
   } else {
@@ -2981,23 +3517,37 @@ export function updateOutfieldAI(
     p.animState = 'jockey';
   } else if (nextSpeed < 0.36) {
     p.animState = 'idle';
-  } else if (desiredAnim === 'sprint' && nextSpeed > 4.25) {
+  } else if (!isExhausted && desiredAnim === 'sprint' && nextSpeed > 4.25) {
     p.animState = 'sprint';
   } else {
     p.animState = 'run';
   }
 
+  // 20-second continuous max-sprint stamina drain (-5.0/s -> 100->0 in 20s), light jump cost & slow recovery
   let staminaDelta: number;
-  if (p.animState === 'sprint' && nextSpeed > 4.1) {
-    staminaDelta = -6.4 * dt;
+  if (isChasingFastDribble && nextSpeed > 3.6) {
+    staminaDelta = -3.5 * dt;
+  } else if (p.animState === 'sprint' && nextSpeed > 4.1) {
+    const sprintCostScale = clamp(0.60 + 0.40 * nextRamp, 0.60, 1.0);
+    staminaDelta = -5.0 * sprintCostScale * dt;
   } else if (nextSpeed >= 2.2) {
-    staminaDelta = -0.9 * dt;
+    staminaDelta = -0.45 * dt;
   } else if (nextSpeed >= 0.36) {
-    staminaDelta = 3.2 * dt;
+    staminaDelta = 1.55 * dt;
   } else {
-    staminaDelta = 5.8 * dt;
+    staminaDelta = 2.65 * dt;
+  }
+  if (p.role !== 'GK' && p.y > 0.08 && p.vy > 0.3) {
+    staminaDelta -= 1.1 * dt;
   }
   p.stamina = clamp(p.stamina + staminaDelta, 0, 100);
+  if (p.stamina <= 0.1) {
+    p.stamina = 0;
+    runtime.exhaustedIds.add(p.id);
+  } else if (runtime.exhaustedIds.has(p.id) && p.stamina >= 99.5) {
+    p.stamina = 100;
+    runtime.exhaustedIds.delete(p.id);
+  }
 
   const prevYaw = p.yaw;
   const turnSpeedRadPerSec = isGoalTurning ? 3.5 : 5.8;

@@ -207,6 +207,18 @@ export function buildLiveMatchSnapshot(state: {
             ...(state.runtime.giveAndGoState
               ? { giveAndGoState: structuredClone(state.runtime.giveAndGoState) }
               : {}),
+            ...(state.runtime.exhaustedIds
+              ? { exhaustedIds: [...state.runtime.exhaustedIds] }
+              : {}),
+            ...(state.runtime.sprintRampById
+              ? { sprintRampById: { ...state.runtime.sprintRampById } }
+              : {}),
+            ...(state.runtime.fastDribbleUntilById
+              ? { fastDribbleUntilById: { ...state.runtime.fastDribbleUntilById } }
+              : {}),
+            ...(state.runtime.prevDesiredDirById
+              ? { prevDesiredDirById: structuredClone(state.runtime.prevDesiredDirById) }
+              : {}),
             ...(state.runtime.telemetry
               ? {
                   telemetry: {
@@ -459,6 +471,32 @@ export function validateAndRestoreSnapshot(
                         Number.isFinite(v.targetX) &&
                         Number.isFinite(v.targetZ) &&
                         Number.isFinite(v.untilSec)
+                    )
+                  ),
+                }
+              : {}),
+            ...(Array.isArray(snapshot.runtime.exhaustedIds)
+              ? { exhaustedIds: snapshot.runtime.exhaustedIds.filter((id) => typeof id === 'string') }
+              : {}),
+            ...(snapshot.runtime.sprintRampById && typeof snapshot.runtime.sprintRampById === 'object'
+              ? {
+                  sprintRampById: Object.fromEntries(
+                    Object.entries(snapshot.runtime.sprintRampById).filter(([, v]) => typeof v === 'number' && Number.isFinite(v))
+                  ),
+                }
+              : {}),
+            ...(snapshot.runtime.fastDribbleUntilById && typeof snapshot.runtime.fastDribbleUntilById === 'object'
+              ? {
+                  fastDribbleUntilById: Object.fromEntries(
+                    Object.entries(snapshot.runtime.fastDribbleUntilById).filter(([, v]) => typeof v === 'number' && Number.isFinite(v))
+                  ),
+                }
+              : {}),
+            ...(snapshot.runtime.prevDesiredDirById && typeof snapshot.runtime.prevDesiredDirById === 'object'
+              ? {
+                  prevDesiredDirById: Object.fromEntries(
+                    Object.entries(snapshot.runtime.prevDesiredDirById).filter(
+                      ([, v]) => v && typeof v === 'object' && Number.isFinite(v.x) && Number.isFinite(v.z)
                     )
                   ),
                 }

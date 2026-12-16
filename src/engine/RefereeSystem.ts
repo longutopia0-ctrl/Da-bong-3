@@ -348,23 +348,49 @@ export function positionPlayersForSetPiece(
       p.targetYaw = Math.atan2(oppGoalX - p.x, 0 - p.z);
     } else if (referee.phase === 'THROW_IN' && p.team === referee.setPieceTeam) {
       const sideSign = sp.z >= 0 ? 1 : -1;
-      if (p.role === 'GK') {
-        tx = -atkDir * HALF_L + atkDir * 1.25;
-        tz = clamp(sp.z * 0.22, -1.6, 1.6);
-      } else if (p.role === 'CB') {
-        tx = clamp(sp.x - atkDir * 4.8, -HALF_L + 2.4, HALF_L - 2.4);
-        tz = clamp(sp.z * 0.36 - sideSign * 1.6, -HALF_W + 1.8, HALF_W - 1.8);
-      } else if (p.role === 'MF') {
-        tx = clamp(sp.x + atkDir * 2.6, -HALF_L + 2.4, HALF_L - 2.4);
-        tz = clamp(sp.z - sideSign * 3.8, -HALF_W + 1.8, HALF_W - 1.8);
-      } else if (p.role === 'FW_L') {
-        tx = clamp(sp.x + atkDir * 6.2, -HALF_L + 1.8, HALF_L - 1.8);
-        tz = clamp(sp.z - sideSign * 6.5, -HALF_W + 1.6, HALF_W - 1.6);
+      const isAttackingCornerThrow = sp.x * atkDir >= HALF_L - 8.5;
+      if (isAttackingCornerThrow) {
+        const penSpotRole: TacticalRole = taker?.role === 'FW_R' ? 'FW_L' : 'FW_R';
+        if (p.role === 'GK') {
+          tx = -atkDir * HALF_L + atkDir * 1.25;
+          tz = clamp(sp.z * 0.22, -1.6, 1.6);
+        } else if (p.role === penSpotRole) {
+          // Near-corner throw-in: FW stands inside penalty box around penalty spot to head or finish immediately
+          tx = oppGoalX - atkDir * 4.4;
+          tz = clamp(-sideSign * 0.45, -0.8, 0.8);
+        } else if (p.role === 'FW_L' || p.role === 'FW_R') {
+          // Far-post / back-post supporting forward inside box
+          tx = oppGoalX - atkDir * 3.85;
+          tz = -sideSign * 2.25;
+        } else if (p.role === 'MF') {
+          // Edge-of-box (tuyến hai) support option outside box
+          tx = oppGoalX - atkDir * (BOX_DEPTH + 1.9);
+          tz = sideSign * 2.6;
+        } else {
+          // CB holds midfield defensive balance
+          tx = clamp(sp.x - atkDir * 9.5, -HALF_L + 3.2, HALF_L - 3.2);
+          tz = clamp(sp.z * 0.35 - sideSign * 1.5, -HALF_W + 1.8, HALF_W - 1.8);
+        }
+        p.targetYaw = Math.atan2(oppGoalX - p.x, 0 - p.z);
       } else {
-        tx = clamp(sp.x + atkDir * 4.2, -HALF_L + 1.8, HALF_L - 1.8);
-        tz = clamp(sp.z - sideSign * 2.4, -HALF_W + 1.6, HALF_W - 1.6);
+        if (p.role === 'GK') {
+          tx = -atkDir * HALF_L + atkDir * 1.25;
+          tz = clamp(sp.z * 0.22, -1.6, 1.6);
+        } else if (p.role === 'CB') {
+          tx = clamp(sp.x - atkDir * 4.8, -HALF_L + 2.4, HALF_L - 2.4);
+          tz = clamp(sp.z * 0.36 - sideSign * 1.6, -HALF_W + 1.8, HALF_W - 1.8);
+        } else if (p.role === 'MF') {
+          tx = clamp(sp.x + atkDir * 2.6, -HALF_L + 2.4, HALF_L - 2.4);
+          tz = clamp(sp.z - sideSign * 3.8, -HALF_W + 1.8, HALF_W - 1.8);
+        } else if (p.role === 'FW_L') {
+          tx = clamp(sp.x + atkDir * 6.2, -HALF_L + 1.8, HALF_L - 1.8);
+          tz = clamp(sp.z - sideSign * 6.5, -HALF_W + 1.6, HALF_W - 1.6);
+        } else {
+          tx = clamp(sp.x + atkDir * 4.2, -HALF_L + 1.8, HALF_L - 1.8);
+          tz = clamp(sp.z - sideSign * 2.4, -HALF_W + 1.6, HALF_W - 1.6);
+        }
+        p.targetYaw = Math.atan2(sp.x - p.x, sp.z - p.z);
       }
-      p.targetYaw = Math.atan2(sp.x - p.x, sp.z - p.z);
     } else {
       const slot = getSetPieceSlot(p, sp.x, sp.z, half);
       tx = slot.x;

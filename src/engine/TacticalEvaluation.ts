@@ -755,11 +755,12 @@ export function evaluateShotChance(
     { y: 1.70, zone: 'TOP_A' },
   ];
 
-  // Realistic body balance & foot readiness assessment (gentle ~10% reduction under awkward posture/speed/pressure)
+  // Realistic body balance, stamina & foot readiness assessment
   const moveSpeed = Math.hypot(p.vx, p.vz);
   const nearestDefDist = minDistToPlayers(p.x, p.z, enemies, true);
   const strideUnsettled = clamp((moveSpeed - 3.0) / 3.2, 0, 1);
   const closePressure = clamp((2.1 - nearestDefDist) / 1.5, 0, 1);
+  const staminaShotFactor = p.role === 'GK' || p.stamina >= 85 ? 1.0 : clamp(0.82 + (p.stamina / 85) * 0.18, 0.82, 1.0);
 
   const gkStunned = Boolean(oppGK && oppGK.stumbleTimer > 0);
   const gkMidLowDive = Boolean(
@@ -817,9 +818,10 @@ export function evaluateShotChance(
       : { dist: 3.2, t: 0.9 };
     const gkRayDist = gkSeg.dist;
 
-    // Apparent goal target margin inside inner posts (accounts for shooter distance scatter)
+    // Apparent goal target margin inside inner posts (accounts for shooter distance & stamina scatter)
     const horizMargin = Math.max(0.08, innerHalfGW - Math.abs(gz));
-    const estScatter = 0.15 + clamp(shotDist / 22.0, 0.08, 0.78) * 0.30;
+    const fatigueScatterMult = 1 + (1 - staminaShotFactor) * 1.45;
+    const estScatter = (0.15 + clamp(shotDist / 22.0, 0.08, 0.78) * 0.30) * fatigueScatterMult;
     const horizMarginRatio = clamp((horizMargin * viewCos) / Math.max(0.18, estScatter), 0.35, 1.0);
 
     // Near vs Far post geometry from angled positions
@@ -891,10 +893,14 @@ export function evaluateShotChance(
 
         const gkCoversHeightAtRay =
           gy <= (gkMidLowDive ? 1.40 : gkMidHighDive ? 2.08 : 1.72) && !gkStunned;
-        const rayCone = effReach * 1.15;
+        const distShooterToGK = dist2D(p.x, p.z, oppGK.x, oppGK.z);
+        const gkAdvanceNarrow =
+          !gkStunned && oppGK.animState !== 'gkSpread1v1' && distShooterToGK < 5.6 && (oppGK.x - p.x) * dir > 0.35
+            ? clamp((5.6 - distShooterToGK) / 4.2, 0, 1)
+            : 0;
+        const rayCone = effReach * (1.15 + gkAdvanceNarrow * 0.38);
         let rayBlockMult = 1.0;
         if (gkSeg.t > 0.02 && gkSeg.t < 0.98 && gkRayDist < rayCone && gkCoversHeightAtRay) {
-          const distShooterToGK = dist2D(p.x, p.z, oppGK.x, oppGK.z);
           if (gy > 1.50 && distShooterToGK >= 2.0) {
             rayBlockMult = clamp(0.44 + (gkRayDist / rayCone) * 0.38, 0.44, 0.82);
           } else {
@@ -914,7 +920,7 @@ export function evaluateShotChance(
         gkBeatProb = clamp(rawGkBeat * rayBlockMult * longRangeGkReact, 0.05, 0.95);
       }
 
-      // Gentle ~10% calibration (1.06 instead of 1.18) + realismBalanceMult: non-superman shooting without over-nerfing clean chances
+      // Gentle ~10% calibration + realismBalanceMult: non-superman shooting updating live with GK & angle
       const distDecay = clamp(1.06 - shotDist / 23.5, 0.16, 1.0);
       const laneSurvival = clamp(laneOpen * 0.88 + 0.12, 0.08, 1.0);
       const coreProb = gkBeatProb * laneSurvival * distDecay * angleFacingMult * inFrameSurvival * realismBalanceMult;
@@ -938,7 +944,7 @@ export function evaluateShotChance(
     bestLaneOpen >= 0.54 &&
     (!oppGK || bestGkGap >= 2.0 || dist2D(oppGK.x, oppGK.z, oppGoalX, 0) > 2.4 || Math.abs(oppGK.z) > 1.25);
   const effVisionForOpenGoal = gkWideOpenForShot ? Math.max(vision, 0.54) : vision;
-  const goalProb = clamp(bestCornerProb * (0.66 + 0.34 * effVisionForOpenGoal), 0, 0.93);
+  const goalProb = clamp(bestCornerProb * (0.66 + 0.34 * effVisionForOpenGoal) * staminaShotFactor, 0, 0.93);
   const isLongOpenShot =
     dGoal >= 13.0 &&
     dGoal <= 21.8 &&
@@ -946,7 +952,7 @@ export function evaluateShotChance(
     bestGkRayDist >= 1.10 &&
     bestLaneOpen >= 0.72 &&
     (vision >= 0.48 || (gkWideOpenForShot && vision >= 0.32));
-  const score = clamp(goalProb + (isLongOpenShot ? 0.09 : 0), 0, 1);
+  const score = clamp(goalProb, 0, 1);
 
   const cornerZone: ShotPostZone =
     Math.abs(bestZ) < GOAL_WIDTH * 0.14
@@ -1086,14 +1092,19 @@ export function evaluateBestShotStyle(
       const lowTargetFit = shotEval.heightZone === 'LOW' ? 0.06 : gkMidLowDive ? -0.06 : 0;
       styleProb += clearDrive + frontShinRisk + lowTargetFit;
     } else if (style === 'POWER_ROCKET') {
-      // Fastest flight (beat GK reaction + force parry), best for >10.5m open shots & TOP_A ("góc chữ A"), risky up close (<5.5m)
+      // Fastest flight (beat GK reaction + force parry); high top-corner (TOP_A) inside box is lethal, risky only for low/tight shots <5.5m
       const speedRangeFit =
         shotEval.isLongOpenShot || (sit.distGoal >= 11.5 && shotEval.laneOpen >= 0.58)
           ? 0.20
-          : sit.distGoal < 5.5
+          : sit.distGoal < 5.5 && shotEval.heightZone !== 'TOP_A'
             ? -0.20
-            : 0.03;
-      const topACornerFit = shotEval.heightZone === 'TOP_A' && sit.distGoal >= 7.5 ? 0.09 : 0;
+            : 0.04;
+      const topACornerFit =
+        shotEval.heightZone === 'TOP_A' && sit.distGoal >= 3.0
+          ? sit.distGoal <= BOX_DEPTH + 1.5
+            ? 0.22
+            : 0.09
+          : 0;
       const screenedRisk = shotEval.laneOpen < 0.50 ? -0.12 : 0;
       styleProb += speedRangeFit + topACornerFit + screenedRisk;
     }
@@ -1112,11 +1123,11 @@ export function evaluateBestShotStyle(
 
       if (existingNote.activeStyle === style) {
         if (noteExp >= 4 && existingNote.failStreak === 0) {
-          styleProb += 0.14 + Math.min(0.10, (noteExp - 4) * 0.016);
+          styleProb += 0.18 + Math.min(0.14, (noteExp - 4) * 0.02);
         } else if (noteExp > 0 && existingNote.failStreak === 0) {
-          styleProb += 0.06 + noteExp * 0.015;
+          styleProb += 0.12 + noteExp * 0.02;
         } else if (existingNote.failStreak === 0) {
-          styleProb += 0.02;
+          styleProb += 0.03;
         }
       } else if (existingNote.avoidStyles.includes(style)) {
         const fails = existingNote.styleStats?.[style]?.failCount ?? 1;
@@ -1164,6 +1175,15 @@ export function findBestTeamShotTeammate(
     (m) => m.team === p.team && m.id !== p.id && !m.isEjected && (m.role === 'FW_L' || m.role === 'FW_R' || m.role === 'MF')
   );
 
+  const oppGKOutDist = oppGK ? dist2D(oppGK.x, oppGK.z, oppGoalX, 0) : 0;
+  const oppGKDistFromCarrier = oppGK ? dist2D(p.x, p.z, oppGK.x, oppGK.z) : 99;
+  const oppGKAdvancing1v1 = Boolean(
+    oppGK &&
+      distGoal < 15.8 &&
+      (oppGKDistFromCarrier < 7.4 || oppGKOutDist > 2.25) &&
+      isFrontPathClearToGoal(p, enemies, oppGoalX, dir)
+  );
+
   let bestAssist: { mate: PlayerEntity; laneOpen: number; loft: boolean; goalProb: number; rank: number } | null = null;
 
   for (const mate of attackers) {
@@ -1174,7 +1194,7 @@ export function findBestTeamShotTeammate(
     if (lane < 0.44) continue;
 
     const isFarPost = mate.z * p.z <= 0.35 && Math.abs(mate.z - p.z) >= 2.0;
-    const isSquarePosition = distGoal < 14.5 && Math.abs(mate.z - p.z) >= 1.6;
+    const isSquarePosition = (distGoal < 14.5 || oppGKAdvancing1v1) && Math.abs(mate.z - p.z) >= 1.5;
     let mateSpace = 99;
     let effMateSpace = 99;
     for (const e of enemies) {
@@ -1261,14 +1281,22 @@ export function findBestTeamShotTeammate(
       isSquarePosition && (mate.role === 'FW_L' || mate.role === 'FW_R')
         ? (squareCrossBonus - 0.22) * 0.35
         : 0;
+    const gk1v1AssistBoost =
+      oppGKAdvancing1v1 && mateSpace >= 1.9 && lane >= 0.56 && (mate.role === 'FW_L' || mate.role === 'FW_R')
+        ? 0.09
+        : 0;
     const effectiveMateProb = clamp(
-      mateEval.goalProb + farPostBonus + squareBoost + mateSitAdj + assistNoteAdj,
+      mateEval.goalProb + farPostBonus + squareBoost + gk1v1AssistBoost + mateSitAdj + assistNoteAdj,
       0,
       0.96
     );
 
     if (mateEval.laneOpen >= 0.48) {
-      const rank = effectiveMateProb + lane * 0.16 + (isSquarePosition ? squareCrossBonus * 0.18 : 0);
+      const rank =
+        effectiveMateProb +
+        lane * 0.16 +
+        (isSquarePosition ? squareCrossBonus * 0.18 : 0) +
+        (oppGKAdvancing1v1 ? 0.12 : 0);
       if (!bestAssist || rank > bestAssist.rank) {
         bestAssist = { mate, laneOpen: lane, loft, goalProb: effectiveMateProb, rank };
       }
@@ -1276,7 +1304,8 @@ export function findBestTeamShotTeammate(
   }
 
   if (!bestAssist) return null;
-  const minGain = clamp(0.09 - squareCrossBonus * 0.27, -0.04, 0.08);
+  const baseMinGain = clamp(0.09 - squareCrossBonus * 0.27, -0.04, 0.08);
+  const minGain = oppGKAdvancing1v1 ? Math.min(baseMinGain, -0.02) : baseMinGain;
   if (
     bestAssist.goalProb > ownShotEval.goalProb + minGain ||
     (ownShotEval.laneOpen < 0.46 && bestAssist.goalProb >= 0.34)
@@ -1887,7 +1916,36 @@ export function findBestPassTarget(
         }
       }
 
-      const cardScore = cArrival.catchSuccessProb * 1.45 + situationFit + noteScoreAdj;
+      // Explicitly evaluate opponent CB & MF intercept/closing risk along card trajectory + shooter vision to card aim
+      let cbMfCorridorRisk = 0;
+      const cardVision = getVisionConfidence(p, cAimX, cAimZ);
+      for (const e of enemies) {
+        if (e.role !== 'CB' && e.role !== 'MF') continue;
+        const futT = Math.min(0.45, cArrival.flightTime * 0.55);
+        const exFut = e.x + e.vx * futT;
+        const ezFut = e.z + e.vz * futT;
+        const segNow = pointToSegmentDist(e.x, e.z, p.x, p.z, cAimX, cAimZ);
+        const segFut = pointToSegmentDist(exFut, ezFut, p.x, p.z, cAimX, cAimZ);
+        const minSegDist = Math.min(segNow.dist, segFut.dist);
+        const segT = segFut.dist < segNow.dist ? segFut.t : segNow.t;
+        if (!cLoft && segT > 0.05 && segT < 0.96 && minSegDist < 1.38) {
+          const ballTAtSeg = cArrival.flightTime * segT;
+          const enemyStepT = Math.max(0, (minSegDist - 0.55) / 4.35);
+          if (enemyStepT <= ballTAtSeg + 0.08) {
+            cbMfCorridorRisk = Math.max(cbMfCorridorRisk, clamp((1.38 - minSegDist) * 0.42, 0.06, 0.48));
+          }
+        }
+      }
+      const receiverTimingPenalty =
+        cArrival.mateArrivalTime > cArrival.flightTime + 0.22
+          ? clamp((cArrival.mateArrivalTime - cArrival.flightTime - 0.22) * 0.35, 0, 0.30)
+          : 0;
+      const visionCardMult = 0.72 + 0.28 * cardVision;
+
+      const cardScore =
+        (cArrival.catchSuccessProb * 1.45 * visionCardMult + situationFit + noteScoreAdj) -
+        cbMfCorridorRisk -
+        receiverTimingPenalty;
       const scatter = cTier === 'LIGHT' ? 0.02 : cTier === 'MEDIUM' ? 0.06 : 0.14;
 
       if (!bestCard || cardScore > bestCard.cardScore) {
@@ -2034,6 +2092,7 @@ export function evaluateBestDribbleVector(
   const situation = classifyDribbleSituation(p, dir, nearestEnemyDist, curBestLane);
   const note = notes.getDribbleNote(situation.key);
 
+  const oppGK = players.find((e) => e.team !== p.team && e.role === 'GK' && !e.isEjected);
   const offsets = [0, -0.34, 0.34, -0.70, 0.70, -1.08, 1.08, -1.48, 1.48, -1.92, 1.92, -2.38, 2.38, Math.PI];
   let best: DribbleVectorEval = {
     yaw: nearBoundary ? centerYaw : goalYaw,
@@ -2046,16 +2105,34 @@ export function evaluateBestDribbleVector(
   };
 
   const clearanceScale = Math.max(2.0, dribbleUnmarkedDist * 0.95);
-  const activeEnemies = enemies.filter((e) => !e.isEjected);
   const minPredictedDist = (qx: number, qz: number, tPred: number): number => {
     let bestD = 99;
-    for (const e of activeEnemies) {
+    for (const e of enemies) {
+      if (e.isEjected) continue;
       const ex = e.x + e.vx * tPred;
       const ez = e.z + e.vz * tPred;
       bestD = Math.min(bestD, dist2D(qx, qz, ex, ez));
     }
     return bestD;
   };
+
+  // Detect whether running dead-straight toward goal collides with a nearby CB/MF in the front cone
+  let straightFrontBlocked = false;
+  {
+    const gDirX = Math.sin(goalYaw);
+    const gDirZ = Math.cos(goalYaw);
+    for (const e of enemies) {
+      if (e.isEjected || e.role === 'GK' || e.stumbleTimer > 0) continue;
+      const dE = dist2D(p.x, p.z, e.x, e.z);
+      if (dE < 4.5 && (e.x - p.x) * dir > -0.15) {
+        const seg = pointToSegmentDist(e.x + e.vx * 0.2, e.z + e.vz * 0.2, p.x, p.z, p.x + gDirX * 2.6, p.z + gDirZ * 2.6);
+        if (seg.dist < 1.38) {
+          straightFrontBlocked = true;
+          break;
+        }
+      }
+    }
+  }
 
   for (const off of offsets) {
     const testYaw = normalizeAngle(goalYaw + off);
@@ -2085,16 +2162,17 @@ export function evaluateBestDribbleVector(
     const clearance = Math.min(c1, c2, c3);
 
     let corridorBlockedPenalty = 0;
-    for (const e of activeEnemies) {
-      if (e.stumbleTimer > 0) continue;
+    for (const e of enemies) {
+      if (e.isEjected || e.stumbleTimer > 0) continue;
       const seg = pointToSegmentDist(e.x + e.vx * 0.20, e.z + e.vz * 0.20, p.x, p.z, probeX, probeZ);
       if (seg.t > 0.04 && seg.t < 0.94 && seg.dist < 1.15) {
         corridorBlockedPenalty = Math.max(corridorBlockedPenalty, (1.15 - seg.dist) * 1.65);
       }
       const dNow = dist2D(p.x, p.z, e.x, e.z);
       if (dNow < 3.6) {
-        const toStepX = (step2X - e.x) / Math.max(0.1, dist2D(e.x, e.z, step2X, step2Z));
-        const toStepZ = (step2Z - e.z) / Math.max(0.1, dist2D(e.x, e.z, step2X, step2Z));
+        const toStepDist = Math.max(0.1, dist2D(e.x, e.z, step2X, step2Z));
+        const toStepX = (step2X - e.x) / toStepDist;
+        const toStepZ = (step2Z - e.z) / toStepDist;
         const closingIntoPath = toStepX * e.vx + toStepZ * e.vz;
         if (closingIntoPath > 1.2 && c2 < 1.6) {
           corridorBlockedPenalty = Math.max(corridorBlockedPenalty, (1.6 - c2) * 0.85);
@@ -2108,6 +2186,36 @@ export function evaluateBestDribbleVector(
       if (dist2D(probeX, probeZ, m.x, m.z) < 3.0) continue;
       bestFutureLane = Math.max(bestFutureLane, evaluatePassLane(probeX, probeZ, m.x, m.z, enemies));
     }
+
+    // Evaluate future shooting quality at (probeX, probeZ): open shot lanes to posts, GK angle gap, and preferred-foot cut-in
+    let futureShotBonus = 0;
+    const probeGoalDist = dist2D(probeX, probeZ, oppGoalX, 0);
+    if (probeX * dir > -2.5 && probeGoalDist < 19.5) {
+      let bestShotLaneAtProbe = 0;
+      let bestPostGapAtProbe = 0;
+      const postTargets = [-GOAL_WIDTH * 0.34, 0, GOAL_WIDTH * 0.34];
+      for (const gz of postTargets) {
+        const shotLane = evaluatePassLane(probeX, probeZ, oppGoalX, gz, enemies);
+        const gkRay = oppGK ? pointToSegmentDist(oppGK.x, oppGK.z, probeX, probeZ, oppGoalX, gz).dist : 2.6;
+        const viewCos = Math.abs(oppGoalX - probeX) / Math.max(0.5, dist2D(probeX, probeZ, oppGoalX, gz));
+        const combined = shotLane * 0.65 + clamp(gkRay / 2.2, 0, 1) * 0.35;
+        if (combined > bestShotLaneAtProbe) {
+          bestShotLaneAtProbe = combined;
+          bestPostGapAtProbe = viewCos * shotLane;
+        }
+      }
+      const footSidePrefZ = p.preferredFoot === 'right' ? 1 : -1;
+      const cutInsideAlign =
+        probeGoalDist < 16.5 && Math.abs(probeZ) > 0.8
+          ? clamp(-Math.sign(probeZ) * footSidePrefZ * 0.08, -0.04, 0.08)
+          : 0;
+      futureShotBonus = bestShotLaneAtProbe * 0.24 + bestPostGapAtProbe * 0.12 + cutInsideAlign;
+    }
+
+    // Encourage non-linear evasion sidestep when running straight is contested by CB/MF
+    const straightPenalty = straightFrontBlocked && Math.abs(off) < 0.22 ? 0.16 : 0;
+    const evadeAngleBonus =
+      straightFrontBlocked && Math.abs(off) >= 0.32 && Math.abs(off) <= 1.15 && clearance >= 1.45 ? 0.11 : 0;
 
     const seamGain = Math.max(0, bestFutureLane - curBestLane);
     const opensPassLane = bestFutureLane >= 0.64 && (curBestLane < 0.64 || Math.abs(off) > 0.35);
@@ -2151,6 +2259,22 @@ export function evaluateBestDribbleVector(
     const edgeDistNext = Math.min(HALF_L - Math.abs(probeX), HALF_W - Math.abs(probeZ));
     const infieldBonus = edgeDistNow < 3.0 ? clamp((edgeDistNext - edgeDistNow) * 0.42, -0.85, 0.95) : 0;
 
+    // Wing corridor fast-dribble incentive when centrally blocked or distant from goal with open wide lane for far-post cross
+    const carrierDistToGoal = dist2D(p.x, p.z, oppGoalX, 0);
+    const farSideCrossReady = mates.some(
+      (m) => m.z * probeZ < -0.5 && (oppGoalX - m.x) * dir <= BOX_DEPTH + 5.5
+    );
+    const wingAdvanceBonus =
+      !isCB &&
+      carrierDistToGoal >= 10.5 &&
+      (straightFrontBlocked || nearestEnemyDist < 3.4) &&
+      Math.abs(probeZ) >= 3.0 &&
+      Math.abs(probeZ) <= HALF_W - 1.35 &&
+      dirX * dir >= 0.42 &&
+      clearance >= 1.85
+        ? 0.18 + (farSideCrossReady ? 0.10 : 0)
+        : 0;
+
     const cbAdvanceTrim = isCB && p.x * dir > -2.5 ? 0.08 : nearBoundary ? 0.14 : 0.24;
     const goalProgress = clearance >= 1.35 ? Math.cos(off) * cbAdvanceTrim : Math.cos(off) * 0.06;
     const openCorridorBonus = clearance >= 2.25 ? clamp((clearance - 2.25) * 0.16, 0, 0.30) : 0;
@@ -2162,8 +2286,12 @@ export function evaluateBestDribbleVector(
       infieldBonus +
       goalProgress +
       openCorridorBonus +
+      futureShotBonus +
+      wingAdvanceBonus +
+      evadeAngleBonus +
       vision * 0.1 +
       noteAdj -
+      straightPenalty -
       corridorBlockedPenalty -
       hardCollisionPenalty;
 

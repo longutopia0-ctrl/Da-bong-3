@@ -114,7 +114,7 @@ export function evaluateThrowInPlan(
   const dir = getTeamDir(taker.team, half);
   const enemies = players.filter((e) => e.team !== taker.team && e.role !== 'GK' && !e.isEjected);
   const allEnemies = players.filter((e) => e.team !== taker.team && !e.isEjected);
-  const isCornerArea = dir * taker.x >= HALF_L - 6.8;
+  const isCornerArea = dir * taker.x >= HALF_L - 8.5;
   const takerEnemyDist = minDistToPlayers(taker.x, taker.z, enemies);
 
   const candidates = players
@@ -403,6 +403,10 @@ export class FootballSimulation {
     flaggedPlayerIds: new Set<string>(),
     goalTurnState: {},
     giveAndGoState: {},
+    exhaustedIds: new Set<string>(),
+    sprintRampById: {},
+    fastDribbleUntilById: {},
+    prevDesiredDirById: {},
   };
   private telemetry: Record<TeamId, TeamTacticalTelemetry> = {
     home: createEmptyTeamTelemetry(),
@@ -620,6 +624,10 @@ export class FootballSimulation {
         tickCount: this.tickCount,
         goalTurnState: this.outfieldRuntime.goalTurnState ? structuredClone(this.outfieldRuntime.goalTurnState) : {},
         giveAndGoState: this.outfieldRuntime.giveAndGoState ? structuredClone(this.outfieldRuntime.giveAndGoState) : {},
+        exhaustedIds: this.outfieldRuntime.exhaustedIds ? [...this.outfieldRuntime.exhaustedIds] : [],
+        sprintRampById: this.outfieldRuntime.sprintRampById ? { ...this.outfieldRuntime.sprintRampById } : {},
+        fastDribbleUntilById: this.outfieldRuntime.fastDribbleUntilById ? { ...this.outfieldRuntime.fastDribbleUntilById } : {},
+        prevDesiredDirById: this.outfieldRuntime.prevDesiredDirById ? structuredClone(this.outfieldRuntime.prevDesiredDirById) : {},
         setPieceWaitCap: this.setPieceWaitCap,
         throwInObsElapsed: this.throwInObsElapsed,
         setPieceWhistleBlown: this.setPieceWhistleBlown,
@@ -686,6 +694,16 @@ export class FootballSimulation {
         : {};
       this.outfieldRuntime.giveAndGoState = restored.runtime.giveAndGoState
         ? structuredClone(restored.runtime.giveAndGoState)
+        : {};
+      this.outfieldRuntime.exhaustedIds = new Set<string>(restored.runtime.exhaustedIds ?? []);
+      this.outfieldRuntime.sprintRampById = restored.runtime.sprintRampById
+        ? { ...restored.runtime.sprintRampById }
+        : {};
+      this.outfieldRuntime.fastDribbleUntilById = restored.runtime.fastDribbleUntilById
+        ? { ...restored.runtime.fastDribbleUntilById }
+        : {};
+      this.outfieldRuntime.prevDesiredDirById = restored.runtime.prevDesiredDirById
+        ? structuredClone(restored.runtime.prevDesiredDirById)
         : {};
       this.tickCount = restored.runtime.tickCount;
       if (restored.runtime.telemetry) {
@@ -853,7 +871,7 @@ export class FootballSimulation {
       // Gentle stamina recovery during set-pieces / goal celebrations
       this.players.forEach((pl) => {
         if (pl.role !== 'GK') {
-          pl.stamina = clamp(pl.stamina + 3.2 * safeDt, 0, 100);
+          pl.stamina = clamp(pl.stamina + 2.4 * safeDt, 0, 100);
         }
       });
     }
@@ -941,6 +959,10 @@ export class FootballSimulation {
     this.outfieldRuntime.shieldAppliedIds?.clear();
     this.outfieldRuntime.goalTurnState = {};
     this.outfieldRuntime.giveAndGoState = {};
+    this.outfieldRuntime.exhaustedIds?.clear();
+    this.outfieldRuntime.sprintRampById = {};
+    this.outfieldRuntime.fastDribbleUntilById = {};
+    this.outfieldRuntime.prevDesiredDirById = {};
   }
 
   private resetPositionsForKickoff(team: TeamId) {
@@ -1828,11 +1850,14 @@ export class FootballSimulation {
       postureDelta < 0.5 ? p.preferredFoot : normalizeAngle(shotYaw - p.yaw) > 0 ? 'left' : 'right';
     const isWeakFoot = useFoot !== p.preferredFoot;
     const footMult = isWeakFoot ? Math.min(0.86, this.config.physics.weakFootFactor) : 1.0;
-    const finalSpeed = baseSpeed * postureFactor * footMult;
+    const staminaFactor = p.role === 'GK' || p.stamina >= 85 ? 1.0 : clamp(p.stamina / 85, 0, 1);
+    const staminaSpeedMult = 0.84 + 0.16 * staminaFactor;
+    const finalSpeed = baseSpeed * postureFactor * footMult * staminaSpeedMult;
 
     const postureScatterRad = postureAligned ? 0 : clamp((postureDelta - 0.52) * 0.115, 0.025, 0.16);
+    const staminaScatterRad = (1 - staminaFactor) * 0.085;
     const weakScatterRad =
-      (isWeakFoot ? (1 - this.config.physics.weakFootFactor) * 0.48 : 0) + postureScatterRad;
+      (isWeakFoot ? (1 - this.config.physics.weakFootFactor) * 0.48 : 0) + postureScatterRad + staminaScatterRad;
     const finalShotYaw = normalizeAngle(
       shotYaw + (weakScatterRad > 0 ? (this.rng.next() - 0.5) * weakScatterRad : 0)
     );
@@ -1847,7 +1872,7 @@ export class FootballSimulation {
     b.vz = Number.isFinite(b.vz) ? b.vz : 0;
     const minVy = b.y > 0.95 && targetY < b.y - 0.25 ? -3.8 : 0.5;
     b.vy = clamp(neededVy, minVy, shotStyle === 'CHIP_LOB' ? 13.5 : 11.8);
-    b.spinY = isWeakFoot ? spinY * 0.78 : spinY;
+    b.spinY = shotStyle === 'FINESSE_CURVE' ? spinY : isWeakFoot ? spinY * 0.78 : spinY;
     b.lastTouchTeam = p.team;
     b.lastTouchPlayerId = p.id;
     b.isFootPass = false;
@@ -1868,11 +1893,12 @@ export class FootballSimulation {
     const powerRatio = clamp(powerPct / 100, 0.2, 1.0);
     const expBonus = clamp(Number.isFinite(extra?.aimPointsExp) ? (extra?.aimPointsExp ?? 0) : 0, 0, 10) * 1.1;
     const weakAccPenalty = isWeakFoot ? 17 : 0;
+    const staminaAccPenalty = Math.round((1 - staminaFactor) * 18);
     const postureAccBonus = postureAligned
       ? Math.round((1 - postureDelta / 0.52) * 8)
       : -Math.round(clamp((postureDelta - 0.52) * 19, 7, 24));
     const accPct = clamp(
-      Math.round((89 - powerRatio * 37) * (0.72 + accuracyScore * 0.28) + expBonus + postureAccBonus - weakAccPenalty),
+      Math.round((89 - powerRatio * 37) * (0.72 + accuracyScore * 0.28) + expBonus + postureAccBonus - weakAccPenalty - staminaAccPenalty),
       22,
       96
     );
