@@ -24,10 +24,10 @@ import {
   savePassNotes,
   saveShotNotes,
 } from '../src/config/bookGameDefaults';
-import { HALF_L, HALF_W } from '../src/config/pitchDimensions';
-import { FootballSimulation } from '../src/engine/FootballSimulation';
+import { BOX_DEPTH, BOX_WIDTH, HALF_L, HALF_W, PITCH_LENGTH } from '../src/config/pitchDimensions';
+import { FootballSimulation, evaluateCornerPlan } from '../src/engine/FootballSimulation';
 import { createInitialReferee, spawnRosterPlayers } from '../src/engine/MatchSnapshot';
-import { pickSetPieceTakerAndWall } from '../src/engine/RefereeSystem';
+import { pickSetPieceTakerAndWall, positionPlayersForSetPiece } from '../src/engine/RefereeSystem';
 import { SeededRandom } from '../src/engine/SeededRandom';
 import { SoundEngine } from '../src/engine/SoundEngine';
 import { getTeamDir } from '../src/engine/mathUtils';
@@ -109,15 +109,15 @@ describe('Match rules, seeded simulation, low-FPS timestep, and save/load', () =
 
     const sim60Fps = new FootballSimulation(shortCfg, new SoundEngine(), [], undefined, [], undefined, [], undefined, null, 42);
     const simLowFps = new FootballSimulation(shortCfg, new SoundEngine(), [], undefined, [], undefined, [], undefined, null, 42);
-    for (let i = 0; i < 720; i++) {
+    for (let i = 0; i < 1200; i++) {
       sim60Fps.step(1 / 60);
     }
-    for (let i = 0; i < 120; i++) {
+    for (let i = 0; i < 200; i++) {
       simLowFps.step(0.1);
     }
     // At 10 FPS (dt=0.1s), simulation clock advances at ~1.0x pace (not 0.5x slow-motion from old 0.05s clamp!)
-    // Even with an early goal celebration + second kickoff (~3.9s paused), active PLAY clock exceeds 7.0s and matches 60 FPS closely
-    expect(simLowFps.clockSec).toBeGreaterThan(7.0);
+    // Across 20s wall-clock (even with kickoff + full-positioning throw-in pauses), active PLAY clock exceeds 10.0s and matches 60 FPS closely
+    expect(simLowFps.clockSec).toBeGreaterThan(10.0);
     expect(Math.abs(simLowFps.clockSec - sim60Fps.clockSec)).toBeLessThan(1.5);
     expect(simLowFps.ball.x).toBeGreaterThanOrEqual(-HALF_L - 2.5);
     expect(simLowFps.ball.x).toBeLessThanOrEqual(HALF_L + 2.5);
@@ -864,5 +864,243 @@ describe('Match rules, seeded simulation, low-FPS timestep, and save/load', () =
     }
     expect(sim.clockSec).toBeGreaterThan(startClock + 1.0);
     expect(sim.referee.phase).toBe('PLAY');
+  });
+
+  it('v0.27.0: enforces symmetric tactical corner setup for Home/Away (MF & FW takers), deep CB cover, fronting marks, high counter FWs, and full-positioning wait', () => {
+    for (const atkTeam of ['home', 'away'] as const) {
+      const defTeam = atkTeam === 'home' ? 'away' : 'home';
+      const atkDir = getTeamDir(atkTeam, 1);
+      const defDir = -atkDir;
+      const oppGoalX = atkDir * HALF_L;
+      const ownGoalX = -atkDir * HALF_L;
+      const cornerZ = atkTeam === 'home' ? HALF_W : -HALF_W;
+      const cornerSign = Math.sign(cornerZ);
+
+      // Case 1: MF takes corner -> FW_R near/central box, FW_L far post (cột 2), CB deep at own 1/4 pitch
+      const playersMF = spawnRosterPlayers(DEFAULT_BOOKGAME_CONFIG.outfieldAI.visionFovDeg, () => 0.5);
+      const refMF = createInitialReferee(atkTeam);
+      refMF.phase = 'CORNER';
+      refMF.setPieceTeam = atkTeam;
+      refMF.setPiecePos = { x: oppGoalX, y: 0.13, z: cornerZ };
+      refMF.takerId = `${atkTeam}_MF`;
+
+      let ready = false;
+      for (let i = 0; i < 360; i++) {
+        ready = positionPlayersForSetPiece(playersMF, refMF, 1, DEFAULT_BOOKGAME_CONFIG, 1 / 60);
+      }
+      expect(ready).toBe(true);
+
+      const atkCB = playersMF.find((p) => p.id === `${atkTeam}_CB`)!;
+      const atkFWR = playersMF.find((p) => p.id === `${atkTeam}_FW_R`)!;
+      const atkFWL = playersMF.find((p) => p.id === `${atkTeam}_FW_L`)!;
+      const atkMF = playersMF.find((p) => p.id === `${atkTeam}_MF`)!;
+      const defGK = playersMF.find((p) => p.id === `${defTeam}_GK`)!;
+      const defCB = playersMF.find((p) => p.id === `${defTeam}_CB`)!;
+      const defMF = playersMF.find((p) => p.id === `${defTeam}_MF`)!;
+      const defFWL = playersMF.find((p) => p.id === `${defTeam}_FW_L`)!;
+      const defFWR = playersMF.find((p) => p.id === `${defTeam}_FW_R`)!;
+
+      // Attacking CB holds own 1/4 pitch (~9m from own goal)
+      const cbDistFromOwn = (atkCB.x - ownGoalX) * atkDir;
+      expect(cbDistFromOwn).toBeGreaterThan(PITCH_LENGTH * 0.25 - 1.5);
+      expect(cbDistFromOwn).toBeLessThan(PITCH_LENGTH * 0.25 + 1.5);
+
+      // Two attacking FWs inside box (near + far post cột 2)
+      expect((oppGoalX - atkFWR.x) * atkDir).toBeLessThan(BOX_DEPTH);
+      expect((oppGoalX - atkFWL.x) * atkDir).toBeLessThan(BOX_DEPTH);
+      expect(atkFWL.z * cornerSign).toBeLessThan(-1.2);
+
+      // Defending GK stands moderately high level with box attackers (2.55..3.55m off line)
+      const gkDepth = (oppGoalX - defGK.x) * atkDir;
+      expect(gkDepth).toBeGreaterThanOrEqual(2.4);
+      expect(gkDepth).toBeLessThanOrEqual(3.8);
+
+      // Defending CB fronts primary box attacker (closer to corner flag than attacker)
+      const cbToCorner = Math.hypot(oppGoalX - defCB.x, cornerZ - defCB.z);
+      const primaryToCorner = Math.hypot(oppGoalX - atkFWR.x, cornerZ - atkFWR.z);
+      expect(defCB.markingTargetId).toBe(atkFWR.id);
+      expect(cbToCorner).toBeLessThan(primaryToCorner - 0.5);
+
+      // Defending MF marks far-post (cột 2) FW
+      expect(defMF.markingTargetId).toBe(atkFWL.id);
+      expect(Math.hypot(defMF.x - atkFWL.x, defMF.z - atkFWL.z)).toBeLessThan(1.75);
+
+      // Both defending FWs stay high and wide waiting for counter-attack
+      expect(defFWL.x * defDir).toBeGreaterThan(3.0);
+      expect(defFWR.x * defDir).toBeGreaterThan(3.0);
+      expect(Math.sign(defFWL.z)).toBe(-Math.sign(defFWR.z));
+      expect(Math.abs(defFWL.z)).toBeGreaterThan(4.0);
+      expect(Math.abs(defFWR.z)).toBeGreaterThan(4.0);
+
+      // Corner planner never picks deep CB as receiver
+      const plan = evaluateCornerPlan(atkMF, playersMF, 1, DEFAULT_BOOKGAME_CONFIG, 0.13);
+      expect(plan.receiver?.id).not.toBe(atkCB.id);
+
+      // Case 2: FW_R takes corner -> FW_L at cột 2, MF at edge-of-box support marked by defending MF
+      const playersFW = spawnRosterPlayers(DEFAULT_BOOKGAME_CONFIG.outfieldAI.visionFovDeg, () => 0.5);
+      const refFW = createInitialReferee(atkTeam);
+      refFW.phase = 'CORNER';
+      refFW.setPieceTeam = atkTeam;
+      refFW.setPiecePos = { x: oppGoalX, y: 0.13, z: cornerZ };
+      refFW.takerId = `${atkTeam}_FW_R`;
+
+      for (let i = 0; i < 360; i++) {
+        positionPlayersForSetPiece(playersFW, refFW, 1, DEFAULT_BOOKGAME_CONFIG, 1 / 60);
+      }
+      const atkFWL2 = playersFW.find((p) => p.id === `${atkTeam}_FW_L`)!;
+      const atkMF2 = playersFW.find((p) => p.id === `${atkTeam}_MF`)!;
+      const defCB2 = playersFW.find((p) => p.id === `${defTeam}_CB`)!;
+      const defMF2 = playersFW.find((p) => p.id === `${defTeam}_MF`)!;
+      expect((oppGoalX - atkFWL2.x) * atkDir).toBeLessThan(BOX_DEPTH);
+      expect((oppGoalX - atkMF2.x) * atkDir).toBeGreaterThan(BOX_DEPTH);
+      expect(defCB2.markingTargetId).toBe(atkFWL2.id);
+      expect(defMF2.markingTargetId).toBe(atkMF2.id);
+
+      // Moving one non-taker far from slot returns false so referee waits before whistling
+      defFWL.x = oppGoalX - atkDir * 2.0;
+      expect(positionPlayersForSetPiece(playersMF, refMF, 1, DEFAULT_BOOKGAME_CONFIG, 1 / 60)).toBe(false);
+    }
+  });
+
+  it('v0.29.0: resetMatch clears stale tackleCooldownUntilById & lastScanSightById so kickoff receiver never freezes after replay', () => {
+    const sim = new FootballSimulation(DEFAULT_BOOKGAME_CONFIG, new SoundEngine(), [], undefined, [], undefined, [], undefined, null, 2901);
+    const runtime = (sim as unknown as {
+      outfieldRuntime: {
+        tackleCooldownUntilById?: Record<string, number>;
+        lastScanSightById?: Record<string, Record<string, number>>;
+      };
+    }).outfieldRuntime;
+
+    // Simulate late-match stale cooldowns surviving before Replay
+    runtime.tackleCooldownUntilById = { home_MF: 180.8, away_MF: 180.8, home_CB: 180.8, away_CB: 180.8 };
+    runtime.lastScanSightById = { home_MF: { away_FW_L: 180.2 }, away_MF: { home_FW_R: 180.2 } };
+
+    sim.resetMatch();
+    const afterRuntime = (sim as unknown as {
+      outfieldRuntime: {
+        tackleCooldownUntilById?: Record<string, number>;
+        lastScanSightById?: Record<string, Record<string, number>>;
+      };
+    }).outfieldRuntime;
+    expect(afterRuntime.tackleCooldownUntilById).toEqual({});
+    expect(afterRuntime.lastScanSightById).toEqual({});
+
+    // Step through kickoff + early live play and ensure the ball never remains frozen in place
+    let maxBallDisplacement = 0;
+    let lastX = sim.ball.x;
+    let lastZ = sim.ball.z;
+    let frozenPlayTicks = 0;
+    for (let i = 0; i < 360; i++) {
+      sim.step(1 / 60);
+      if (sim.referee.phase === 'PLAY') {
+        const moved = Math.hypot(sim.ball.x - lastX, sim.ball.z - lastZ);
+        maxBallDisplacement = Math.max(maxBallDisplacement, moved);
+        if (moved < 0.005) frozenPlayTicks++;
+        else frozenPlayTicks = 0;
+        lastX = sim.ball.x;
+        lastZ = sim.ball.z;
+      }
+    }
+    expect(maxBallDisplacement).toBeGreaterThan(0.08);
+    expect(frozenPlayTicks).toBeLessThan(120);
+  });
+
+  it('v0.29.0: enforces symmetric final-third THROW_IN formation (2-in-box, CB deep, GK step-up, 4-man marking, live drift, and non-CB opp-half taker)', () => {
+    for (const atkTeam of ['home', 'away'] as const) {
+      const defTeam = atkTeam === 'home' ? 'away' : 'home';
+      const atkDir = atkTeam === 'home' ? 1 : -1;
+      const defDir = -atkDir;
+      const ownGoalX = -atkDir * HALF_L;
+      const oppGoalX = atkDir * HALF_L;
+      const spX = oppGoalX - atkDir * 4.5; // inside final third (>= HALF_L - 8.5)
+      const spZ = atkDir * HALF_W;
+
+      // Pick-taker check: CB excluded on opponent-half THROW_IN even when standing right on the spot
+      const pickRoster = spawnRosterPlayers(DEFAULT_BOOKGAME_CONFIG.outfieldAI.visionFovDeg, () => 0.5);
+      for (const p of pickRoster) {
+        if (p.team === atkTeam && p.role === 'CB') {
+          p.x = spX;
+          p.z = spZ - atkDir * 0.2;
+        } else if (p.team === atkTeam && p.role !== 'GK') {
+          p.x = 0;
+          p.z = 0;
+        }
+      }
+      const picked = pickSetPieceTakerAndWall(pickRoster, 'THROW_IN', atkTeam, spX, spZ, DEFAULT_BOOKGAME_CONFIG);
+      expect(picked.takerId).not.toBe(`${atkTeam}_CB`);
+
+      // Case 1 (MF takes) & Case 2 (FW_R takes): both post 2 attackers inside opponent box
+      for (const takerRole of ['MF', 'FW_R'] as const) {
+        const players = spawnRosterPlayers(DEFAULT_BOOKGAME_CONFIG.outfieldAI.visionFovDeg, () => 0.5);
+        const ref = createInitialReferee(atkTeam);
+        ref.phase = 'THROW_IN';
+        ref.setPieceTeam = atkTeam;
+        ref.setPiecePos = { x: spX, y: 0.13, z: spZ };
+        ref.takerId = `${atkTeam}_${takerRole}`;
+
+        for (let i = 0; i < 420; i++) {
+          positionPlayersForSetPiece(players, ref, 1, DEFAULT_BOOKGAME_CONFIG, 1 / 60, 0);
+        }
+
+        const inBoxAttackers = players.filter(
+          (p) =>
+            p.team === atkTeam &&
+            p.role !== 'GK' &&
+            (oppGoalX - p.x) * atkDir < BOX_DEPTH &&
+            Math.abs(p.z) < BOX_WIDTH * 0.5
+        );
+        expect(inBoxAttackers.length).toBe(2);
+
+        const atkCB = players.find((p) => p.id === `${atkTeam}_CB`)!;
+        expect((atkCB.x - ownGoalX) * atkDir).toBeLessThanOrEqual(PITCH_LENGTH * 0.25 + 0.30);
+
+        const defGK = players.find((p) => p.id === `${defTeam}_GK`)!;
+        const defCB = players.find((p) => p.id === `${defTeam}_CB`)!;
+        const defMF = players.find((p) => p.id === `${defTeam}_MF`)!;
+        const defFWs = players.filter((p) => p.team === defTeam && (p.role === 'FW_L' || p.role === 'FW_R'));
+        expect((defGK.x - oppGoalX) * defDir).toBeGreaterThanOrEqual(2.2);
+        expect((defCB.x - oppGoalX) * defDir).toBeLessThanOrEqual(BOX_DEPTH + 0.1);
+        expect(defCB.markingTargetId).toBeTruthy();
+        expect(defMF.markingTargetId).toBeTruthy();
+        const fwMarks = new Set(defFWs.map((f) => f.markingTargetId));
+        expect(fwMarks.has(atkCB.id)).toBe(true);
+        expect(fwMarks.has(ref.takerId)).toBe(true);
+        expect(new Set([defCB.markingTargetId, defMF.markingTargetId, ...fwMarks]).size).toBe(4);
+
+        // Live subtle peel-off drift when throwInObsElapsed > 0 after whistle
+        const beforeX = inBoxAttackers[0].x;
+        const beforeZ = inBoxAttackers[0].z;
+        for (let i = 0; i < 60; i++) {
+          positionPlayersForSetPiece(players, ref, 1, DEFAULT_BOOKGAME_CONFIG, 1 / 60, 0.55);
+        }
+        expect(Math.hypot(inBoxAttackers[0].x - beforeX, inBoxAttackers[0].z - beforeZ)).toBeGreaterThan(0.12);
+      }
+    }
+
+    // Box throw-in execution marks ball as isDecisiveAssist = true
+    const sim = new FootballSimulation(DEFAULT_BOOKGAME_CONFIG, new SoundEngine(), [], undefined, [], undefined, [], undefined, null, 2902);
+    const startSetPiece = (sim as unknown as {
+      startSetPiece: (phase: 'THROW_IN', team: 'home' | 'away', x: number, z: number, label: string) => void;
+    }).startSetPiece.bind(sim);
+    const executeRestart = (sim as unknown as {
+      executeSetPieceRestart: (plan?: unknown) => void;
+    }).executeSetPieceRestart.bind(sim);
+    startSetPiece('THROW_IN', 'home', HALF_L - 4.0, HALF_W, 'Đá biên');
+    const receiver = sim.players.find((p) => p.id === 'home_FW_R')!;
+    receiver.x = HALF_L - 3.6;
+    receiver.z = -0.5;
+    executeRestart({
+      receiver,
+      aimX: HALF_L - 3.6,
+      aimZ: -0.5,
+      speed: 9.5,
+      vy: 4.8,
+      isLoft: true,
+      isEarlyOpen: true,
+      passStyle: 'THROUGH_LOB',
+      reason: 'Đá biên vào vòng cấm!',
+    });
+    expect(sim.ball.isDecisiveAssist).toBe(true);
+    expect(sim.ball.cornerCrossTimer).toBeGreaterThan(0);
   });
 });

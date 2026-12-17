@@ -2042,17 +2042,17 @@ describe('v0.12.0 Tactical AI & Set-Piece Upgrades', () => {
     ref.setPiecePos = { x: HALF_L, y: 0.13, z: HALF_W };
     ref.takerId = 'home_MF';
 
-    // Position players for corner set-piece across frames (allow full run-up across half pitch)
-    for (let i = 0; i < 210; i++) {
+    // Position players for corner set-piece across frames (allow full run-up across pitch)
+    for (let i = 0; i < 360; i++) {
       positionPlayersForSetPiece(players, ref, 1, DEFAULT_BOOKGAME_CONFIG, 1 / 60);
     }
     const homeCB = players.find((p) => p.id === 'home_CB')!;
     const homeFWL = players.find((p) => p.id === 'home_FW_L')!;
     const homeFWR = players.find((p) => p.id === 'home_FW_R')!;
-    // Far-post FW_L moves to opposite z sign (-), edge FW_R stands outside box (>= BOX_DEPTH)
+    // With MF taking corner: FW_L is at far post (-z) inside box, FW_R is in near/central box, CB stays deep at own 1/4 pitch
     expect(homeFWL.z).toBeLessThan(-1.0);
-    expect(HALF_L - homeFWR.x).toBeGreaterThan(BOX_DEPTH);
-    expect(HALF_L - homeCB.x).toBeLessThan(BOX_DEPTH);
+    expect(HALF_L - homeFWR.x).toBeLessThan(BOX_DEPTH);
+    expect(homeCB.x + HALF_L).toBeLessThan(11.0);
 
     const taker = players.find((p) => p.id === 'home_MF')!;
     // Case A: Open box (1 defender in box) -> Pattern 1 LOFT_HEADER_BOX
@@ -2066,16 +2066,32 @@ describe('v0.12.0 Tactical AI & Set-Piece Upgrades', () => {
     expect(openCorner.vy).toBeGreaterThan(6.5);
     expect(openCorner.isDecisiveAssist).toBe(true);
 
-    // Case B: Packed box (>=3 defenders tightly marking CB & FW_L) while tuyến hai FW_R is open -> Pattern 2 GROUND_EDGE_TWO
-    awayDefenders[0].x = homeCB.x + 0.4;
-    awayDefenders[0].z = homeCB.z + 0.3;
-    awayDefenders[1].x = homeFWL.x + 0.35;
-    awayDefenders[1].z = homeFWL.z - 0.35;
-    awayDefenders[2].x = HALF_L - 2.5;
-    awayDefenders[2].z = 0;
-    const packedCorner = evaluateCornerPlan(taker, players, 1, DEFAULT_BOOKGAME_CONFIG, 0.13);
+    // Case B: FW_R takes corner so MF supports tuyến hai; packed box (>=3 defenders) while MF is open -> Pattern 2 GROUND_EDGE_TWO
+    const playersFW = spawnRosterPlayers(145, () => 0.5);
+    const refFW = createInitialReferee('home');
+    refFW.phase = 'CORNER';
+    refFW.setPieceTeam = 'home';
+    refFW.setPiecePos = { x: HALF_L, y: 0.13, z: HALF_W };
+    refFW.takerId = 'home_FW_R';
+    for (let i = 0; i < 360; i++) {
+      positionPlayersForSetPiece(playersFW, refFW, 1, DEFAULT_BOOKGAME_CONFIG, 1 / 60);
+    }
+    const takerFW = playersFW.find((p) => p.id === 'home_FW_R')!;
+    const homeMFEdge = playersFW.find((p) => p.id === 'home_MF')!;
+    const homeFWLBox = playersFW.find((p) => p.id === 'home_FW_L')!;
+    expect(HALF_L - homeMFEdge.x).toBeGreaterThan(BOX_DEPTH);
+    const awayDefsFW = playersFW.filter((p) => p.team === 'away' && p.role !== 'GK');
+    awayDefsFW[0].x = homeFWLBox.x + 0.35;
+    awayDefsFW[0].z = homeFWLBox.z + 0.3;
+    awayDefsFW[1].x = HALF_L - 3.4;
+    awayDefsFW[1].z = 0.8;
+    awayDefsFW[2].x = HALF_L - 2.5;
+    awayDefsFW[2].z = -0.2;
+    awayDefsFW[3].x = -8.0;
+    awayDefsFW[3].z = -6.0;
+    const packedCorner = evaluateCornerPlan(takerFW, playersFW, 1, DEFAULT_BOOKGAME_CONFIG, 0.13);
     expect(packedCorner.pattern).toBe('GROUND_EDGE_TWO');
-    expect(packedCorner.receiver?.id).toBe(homeFWR.id);
+    expect(packedCorner.receiver?.id).toBe(homeMFEdge.id);
     expect(packedCorner.vy).toBeLessThan(0.6);
   });
 
@@ -2657,7 +2673,7 @@ describe('v0.13.0 Tactical AI: Anti-Fighting, Close-Shot Dribble, 1-1-2 GK-Avoid
     const markCushion = getDefensiveMarkingTarget(homeCB, players, ball, 1, true, true);
     expect(dist2D(markCushion.x, markCushion.z, awayFWR.x + awayFWR.vx * 0.16, awayFWR.z + awayFWR.vz * 0.16)).toBeGreaterThanOrEqual(1.10);
     expect(markCushion.x).toBeLessThan(awayFWR.x);
-    expect(markCushion.label).toContain('CB giữ khoảng cách');
+    expect(markCushion.label).toContain('CB kèm sát hướng nhà');
 
     const { hooks } = createHooks();
     updateOutfieldAI(
@@ -2677,10 +2693,19 @@ describe('v0.13.0 Tactical AI: Anti-Fighting, Close-Shot Dribble, 1-1-2 GK-Avoid
     expect(homeCB.lastActionLabel).toContain('CB');
     expect(homeCB.lastActionLabel).toContain('lưng về GK');
 
-    // When carrier turns to face our goal (-X, yaw = -PI/2): CB closes in tightly to shade & tackle
+    // When carrier turns to face our goal (-X, yaw = -PI/2): CB stays capped at 1/4 pitch (-9.0) when carrier is outside, and closes tightly once inside 1/4 pitch
     awayFWR.yaw = -Math.PI / 2;
+    const markCapped = getDefensiveMarkingTarget(homeCB, players, ball, 1, true, true);
+    expect(markCapped.x).toBeLessThanOrEqual(-HALF_L * 0.5 + 1e-6);
+    awayFWR.x = -11.0;
+    awayFWR.vx = 0;
+    awayFWR.vz = 0;
+    ball.x = awayFWR.x - 0.25;
+    ball.z = awayFWR.z;
+    ball.vx = 0;
+    ball.vz = 0;
     const markClose = getDefensiveMarkingTarget(homeCB, players, ball, 1, true, true);
-    expect(dist2D(markClose.x, markClose.z, awayFWR.x + awayFWR.vx * 0.16, awayFWR.z)).toBeLessThan(1.10);
+    expect(dist2D(markClose.x, markClose.z, awayFWR.x, awayFWR.z)).toBeLessThan(1.10);
     expect(markClose.label).toContain('CB áp sát');
   });
 
@@ -3681,10 +3706,10 @@ describe('v0.17.0 Cohesive Block, Strong-Foot Shading, Give-and-Go, Selective St
     const attackBlock = computeTeamBlockContext('home', players, ball, 1);
     expect(attackBlock.teamHasBall).toBe(true);
     expect(attackBlock.shiftZ).toBeGreaterThan(1.2);
-    expect(attackBlock.cbLineX).toBeLessThanOrEqual(-1.199);
+    expect(attackBlock.cbLineX).toBeLessThanOrEqual(-8.999);
     expect(attackBlock.mfLineX).toBeGreaterThan(attackBlock.cbLineX);
     expect(attackBlock.fwLineX).toBeGreaterThan(attackBlock.mfLineX);
-    expect(attackBlock.lineGapCbMf).toBeLessThanOrEqual(11.5);
+    expect(attackBlock.lineGapCbMf).toBeLessThanOrEqual(19.0);
 
     const cbPocket = findOpenAttackingPocket(homeCB, players, ball, 1, DEFAULT_BOOKGAME_CONFIG.outfieldAI.fwDualRunSpread);
     const mfPocket = findOpenAttackingPocket(homeMF, players, ball, 1, DEFAULT_BOOKGAME_CONFIG.outfieldAI.fwDualRunSpread);
@@ -7315,6 +7340,406 @@ describe('v0.26.0 MF Recovery-Bounded Support, Remaining-FW Marking & Pass-Lane 
       expect(defMark.z).toBeGreaterThan(oppFWL.z - 0.5);
       expect(defMark.label).toMatch(/chặn đường chuyền|chéo gôn/i);
     }
+  });
+});
+
+describe('v0.27.0 Aerial Dual Headers, Own-Half High-Pass Control & Strict Back-Pass', () => {
+  it('1. Blocked direct header pass lofts high and far (vy >= 5.2) to safer distant teammate; near-goal header shoots', () => {
+    const players = spawnRosterPlayers(150, () => 0.5);
+    const mf = players.find((p) => p.id === 'home_MF')!;
+    const nearMate = players.find((p) => p.id === 'home_FW_R')!;
+    const farMate = players.find((p) => p.id === 'home_FW_L')!;
+    const homeCB = players.find((p) => p.id === 'home_CB')!;
+    const awayCB = players.find((p) => p.id === 'away_CB')!;
+    const awayMF = players.find((p) => p.id === 'away_MF')!;
+    const awayFWR = players.find((p) => p.id === 'away_FW_R')!;
+    const awayFWL = players.find((p) => p.id === 'away_FW_L')!;
+
+    mf.x = -2.0;
+    mf.z = 1.0;
+    mf.yaw = Math.PI / 2;
+    mf.heightScale = 1.0;
+
+    // Close teammate lane blocked & tightly marked; press enemy right next to mf so chest control is disabled
+    nearMate.x = 2.0;
+    nearMate.z = 2.5;
+    awayMF.x = -0.85;
+    awayMF.z = 1.15;
+    awayCB.x = 1.6;
+    awayCB.z = 2.3;
+    // Another blocker sits right along early segment toward farMate (t ~ 0.25) so ground lane is blocked, while farMate landing zone is wide open
+    farMate.x = 9.5;
+    farMate.z = -5.5;
+    awayFWR.x = 0.8;
+    awayFWR.z = -0.5;
+    // Keep homeCB & awayFWL marked so farMate is cleanest
+    homeCB.x = -9.0;
+    homeCB.z = 4.0;
+    awayFWL.x = -8.4;
+    awayFWL.z = 4.2;
+
+    const ball = createInitialBall();
+    ball.x = mf.x + 0.15;
+    ball.z = mf.z;
+    ball.y = 1.72;
+    ball.vy = -0.2;
+    ball.lastTouchTeam = 'away';
+    ball.lastTouchPlayerId = awayCB.id;
+
+    const h = createHooks();
+    updateOutfieldAI(mf, players, ball, 1, 15.0, DEFAULT_BOOKGAME_CONFIG, new LearningNotesStore([]), createRuntime(), 1 / 60, true, h.hooks, () => 0.5);
+    expect(h.kickBall).toHaveBeenCalledTimes(1);
+    expect(h.kickBall.mock.calls[0][5]).toBe('header');
+    expect(h.kickBall.mock.calls[0][4]).toBeGreaterThanOrEqual(5.2);
+    expect(h.kickBall.mock.calls[0][7]?.id).toBe(farMate.id);
+    expect(mf.lastActionLabel).toContain('cao và xa');
+
+    // Near opponent goal -> header shot fires
+    const playersShot = spawnRosterPlayers(150, () => 0.5);
+    const fw = playersShot.find((p) => p.id === 'home_FW_R')!;
+    const aGK = playersShot.find((p) => p.id === 'away_GK')!;
+    playersShot.forEach((p) => {
+      if (p.id !== fw.id && p.id !== aGK.id) {
+        p.x = -8.0;
+        p.z = p.team === 'home' ? -6.0 : 6.0;
+      }
+    });
+    fw.x = HALF_L - 4.2;
+    fw.z = 0.0;
+    fw.yaw = Math.PI / 2;
+    aGK.x = HALF_L - 1.2;
+    aGK.z = 0.6;
+    const crossBall = createInitialBall();
+    crossBall.x = fw.x + 0.15;
+    crossBall.z = fw.z;
+    crossBall.y = 1.65;
+    crossBall.vy = -0.2;
+    crossBall.lastTouchTeam = 'home';
+    crossBall.lastTouchPlayerId = 'home_MF';
+    crossBall.passTargetId = fw.id;
+    const hShot = createHooks();
+    updateOutfieldAI(fw, playersShot, crossBall, 1, 20.0, DEFAULT_BOOKGAME_CONFIG, new LearningNotesStore([]), createRuntime(), 1 / 60, true, hShot.hooks, () => 0.5);
+    expect(hShot.shootBall).toHaveBeenCalledTimes(1);
+  });
+
+  it('2. Own-half receiver brings down high friendly pass (y=2.0m) and pushes forward when corridor is open', () => {
+    const players = spawnRosterPlayers(150, () => 0.5);
+    const mf = players.find((p) => p.id === 'home_MF')!;
+    players.forEach((p) => {
+      if (p.team === 'away' && p.role !== 'GK') {
+        p.x = -8.0;
+        p.z = 7.5; // well off forward corridor
+      }
+    });
+    mf.x = -6.5; // own half (dGoalFirstTouch = 24.5 > 18.5)
+    mf.z = 0.0;
+    mf.yaw = Math.PI / 2;
+    mf.heightScale = 1.0;
+
+    const highBall = createInitialBall();
+    highBall.x = mf.x + 0.18;
+    highBall.z = mf.z;
+    highBall.y = 2.02;
+    highBall.vy = -0.4;
+    highBall.vx = 2.0;
+    highBall.lastTouchTeam = 'home';
+    highBall.lastTouchPlayerId = 'home_CB';
+    highBall.passTargetId = mf.id;
+    highBall.passProtectTimer = 0.4;
+
+    const h = createHooks();
+    updateOutfieldAI(mf, players, highBall, 1, 18.0, DEFAULT_BOOKGAME_CONFIG, new LearningNotesStore([]), createRuntime(), 1 / 60, true, h.hooks, () => 0.5);
+    expect(h.kickBall).not.toHaveBeenCalled();
+    expect(h.shootBall).not.toHaveBeenCalled();
+    expect(highBall.y).toBeLessThanOrEqual(0.45);
+    expect(highBall.vx).toBeGreaterThan(1.5);
+    expect(mf.animState).toBe('dribble');
+    expect(mf.lastActionLabel).toContain('rê tiếp');
+  });
+
+  it('3. Ground carrier dribbles forward with open corridor when enemy is ~2.0m away, and only escapes/back-passes when right next (< 1.65m)', () => {
+    const players = spawnRosterPlayers(150, () => 0.5);
+    const mf = players.find((p) => p.id === 'home_MF')!;
+    const cb = players.find((p) => p.id === 'home_CB')!;
+    const awayMF = players.find((p) => p.id === 'away_MF')!;
+    players.forEach((p) => {
+      if (p.id !== mf.id && p.id !== cb.id && p.id !== awayMF.id && p.role !== 'GK') {
+        p.x = -12.0;
+        p.z = p.team === 'home' ? -7.5 : 8.5;
+      }
+    });
+    mf.x = -4.0;
+    mf.z = 0.0;
+    mf.yaw = Math.PI / 2;
+    cb.x = -11.5;
+    cb.z = 0.0;
+
+    // Enemy 2.05m to the side (NOT right next, forward corridor wide open) -> dribble forward, no back-pass to CB
+    awayMF.x = -3.8;
+    awayMF.z = 2.05;
+    const ballOpen = createInitialBall();
+    ballOpen.x = mf.x + 0.18;
+    ballOpen.z = mf.z;
+    ballOpen.y = 0.13;
+    const hOpen = createHooks();
+    const rtOpen = createRuntime();
+    rtOpen.lastCarrierId = mf.id;
+    rtOpen.carrierTouchCount = 1;
+    updateOutfieldAI(mf, players, ballOpen, 1, 22.0, DEFAULT_BOOKGAME_CONFIG, new LearningNotesStore([]), rtOpen, 1 / 60, true, hOpen.hooks, () => 0.5);
+    expect(hOpen.kickBall).not.toHaveBeenCalled();
+    expect(ballOpen.vx).toBeGreaterThan(1.5);
+
+    // Enemy right next (< 1.65m) directly blocking front & sides crowded -> pass safely back to CB
+    const awayCB = players.find((p) => p.id === 'away_CB')!;
+    const awayFWR = players.find((p) => p.id === 'away_FW_R')!;
+    mf.cooldown = 0;
+    mf.actionTimer = 0;
+    awayMF.x = mf.x + 1.1;
+    awayMF.z = 0.1;
+    awayCB.x = mf.x + 0.9;
+    awayCB.z = -1.1;
+    awayFWR.x = mf.x + 0.9;
+    awayFWR.z = 1.1;
+    const ballTight = createInitialBall();
+    ballTight.x = mf.x + 0.18;
+    ballTight.z = mf.z;
+    ballTight.y = 0.13;
+    const hTight = createHooks();
+    const rtTight = createRuntime();
+    rtTight.lastCarrierId = mf.id;
+    rtTight.carrierTouchCount = 2;
+    updateOutfieldAI(mf, players, ballTight, 1, 25.0, DEFAULT_BOOKGAME_CONFIG, new LearningNotesStore([]), rtTight, 1 / 60, true, hTight.hooks, () => 0.5);
+    const kickedBack = hTight.kickBall.mock.calls.length > 0 && hTight.kickBall.mock.calls[0][0].id === mf.id && hTight.kickBall.mock.calls[0][1] < mf.x;
+    const escapedBack = ballTight.vx < 0;
+    expect(kickedBack || escapedBack).toBe(true);
+  });
+
+  it('v0.29.0: aerial receiving separates behind pursuers from tight front blockers, cuts diagonally when open, and heads back only when trapped in front', () => {
+    // 1. High friendly pass (y = 1.65m) with defender chasing strictly behind (< 1.65m) -> chest-control forward, NO back-header
+    const playersBehind = spawnRosterPlayers(DEFAULT_BOOKGAME_CONFIG.outfieldAI.visionFovDeg, () => 0.5);
+    const mf = playersBehind.find((p) => p.id === 'home_MF')!;
+    const cb = playersBehind.find((p) => p.id === 'home_CB')!;
+    const chaser = playersBehind.find((p) => p.id === 'away_MF')!;
+    for (const p of playersBehind) {
+      if (p.role !== 'GK' && p.id !== mf.id && p.id !== cb.id && p.id !== chaser.id) {
+        p.x = -14.0;
+        p.z = p.team === 'home' ? -8.5 : 8.5;
+      }
+    }
+    mf.x = 1.0;
+    mf.z = 0.5;
+    mf.yaw = Math.PI / 2;
+    cb.x = -10.5;
+    cb.z = 0.5;
+    chaser.x = mf.x - 1.1; // strictly behind
+    chaser.z = mf.z;
+    const ballBehind = createInitialBall();
+    ballBehind.x = mf.x + 0.2;
+    ballBehind.y = 1.65;
+    ballBehind.z = mf.z;
+    ballBehind.vy = -1.2;
+    ballBehind.vx = 4.0;
+    ballBehind.lastTouchTeam = 'home';
+    ballBehind.lastTouchPlayerId = cb.id;
+    ballBehind.passTargetId = mf.id;
+    const hBehind = createHooks();
+    updateOutfieldAI(
+      mf,
+      playersBehind,
+      ballBehind,
+      1,
+      18.0,
+      DEFAULT_BOOKGAME_CONFIG,
+      new LearningNotesStore([]),
+      createRuntime(),
+      1 / 60,
+      false,
+      hBehind.hooks,
+      () => 0.5
+    );
+    expect(hBehind.kickBall).not.toHaveBeenCalled();
+    expect(ballBehind.vx).toBeGreaterThan(0);
+
+    // 2. High friendly pass on right wing with straight lane blocked & diagonal-inside open -> cuts diagonally inside ('ngoặt xéo')
+    const playersDiag = spawnRosterPlayers(DEFAULT_BOOKGAME_CONFIG.outfieldAI.visionFovDeg, () => 0.5);
+    const fwr = playersDiag.find((p) => p.id === 'home_FW_R')!;
+    const mf2 = playersDiag.find((p) => p.id === 'home_MF')!;
+    const blocker = playersDiag.find((p) => p.id === 'away_CB')!;
+    const flankBlocker = playersDiag.find((p) => p.id === 'away_MF')!;
+    for (const p of playersDiag) {
+      if (p.role !== 'GK' && p.id !== fwr.id && p.id !== mf2.id && p.id !== blocker.id && p.id !== flankBlocker.id) {
+        p.x = -13.0;
+        p.z = p.team === 'home' ? -8.0 : -8.5;
+      }
+    }
+    fwr.x = 4.0;
+    fwr.z = 5.5;
+    fwr.yaw = Math.PI / 2;
+    mf2.x = -2.0;
+    mf2.z = 4.0;
+    blocker.x = fwr.x + 3.5; // blocks straight ahead while leaving clean ~29° diagonal-inside lane
+    blocker.z = fwr.z + 0.1;
+    flankBlocker.x = fwr.x + 2.8; // blocks outer flank
+    flankBlocker.z = fwr.z + 2.2;
+    const ballDiag = createInitialBall();
+    ballDiag.x = fwr.x + 0.15;
+    ballDiag.y = 1.55;
+    ballDiag.z = fwr.z;
+    ballDiag.vy = -1.0;
+    ballDiag.vx = 4.0;
+    ballDiag.lastTouchTeam = 'home';
+    ballDiag.lastTouchPlayerId = mf2.id;
+    ballDiag.passTargetId = fwr.id;
+    const hDiag = createHooks();
+    updateOutfieldAI(
+      fwr,
+      playersDiag,
+      ballDiag,
+      1,
+      20.0,
+      DEFAULT_BOOKGAME_CONFIG,
+      new LearningNotesStore([]),
+      createRuntime(),
+      1 / 60,
+      false,
+      hDiag.hooks,
+      () => 0.5
+    );
+    expect(hDiag.kickBall).not.toHaveBeenCalled();
+    expect(fwr.lastActionLabel).toContain('ngoặt xéo');
+    expect(ballDiag.vz).toBeLessThan(0);
+
+    // 3. High ball outside box with tight front defender (< 1.65m) -> heads back safely
+    const playersFront = spawnRosterPlayers(DEFAULT_BOOKGAME_CONFIG.outfieldAI.visionFovDeg, () => 0.5);
+    const mf3 = playersFront.find((p) => p.id === 'home_MF')!;
+    const cb3 = playersFront.find((p) => p.id === 'home_CB')!;
+    const frontDef = playersFront.find((p) => p.id === 'away_MF')!;
+    const sideDefL = playersFront.find((p) => p.id === 'away_FW_L')!;
+    const sideDefR = playersFront.find((p) => p.id === 'away_FW_R')!;
+    for (const p of playersFront) {
+      if (p.role !== 'GK' && ![mf3.id, cb3.id, frontDef.id, sideDefL.id, sideDefR.id].includes(p.id)) {
+        p.x = -14.0;
+        p.z = p.team === 'home' ? -9.0 : 9.0;
+      }
+    }
+    mf3.x = -1.0;
+    mf3.z = 0.0;
+    mf3.yaw = Math.PI / 2;
+    cb3.x = -10.0;
+    cb3.z = 0.0;
+    frontDef.x = mf3.x + 1.05;
+    frontDef.z = 0.0;
+    sideDefL.x = mf3.x + 0.9;
+    sideDefL.z = -1.3;
+    sideDefR.x = mf3.x + 0.9;
+    sideDefR.z = 1.3;
+    const ballFront = createInitialBall();
+    ballFront.x = mf3.x + 0.2;
+    ballFront.y = 1.65;
+    ballFront.z = 0.0;
+    ballFront.vy = -1.0;
+    ballFront.lastTouchTeam = 'away';
+    ballFront.lastTouchPlayerId = frontDef.id;
+    const hFront = createHooks();
+    updateOutfieldAI(
+      mf3,
+      playersFront,
+      ballFront,
+      1,
+      22.0,
+      DEFAULT_BOOKGAME_CONFIG,
+      new LearningNotesStore([]),
+      createRuntime(),
+      1 / 60,
+      false,
+      hFront.hooks,
+      () => 0.5
+    );
+    expect(hFront.kickBall).toHaveBeenCalledTimes(1);
+    expect(hFront.kickBall.mock.calls[0][1]).toBeLessThan(mf3.x);
+  });
+
+  it('v0.29.0: CB stays strictly inside own 1/4 pitch (<= 9m from own goal) across all phases and never drifts to touchline', () => {
+    const players = spawnRosterPlayers(DEFAULT_BOOKGAME_CONFIG.outfieldAI.visionFovDeg, () => 0.5);
+    const homeCB = players.find((p) => p.id === 'home_CB')!;
+    const homeFW = players.find((p) => p.id === 'home_FW_R')!;
+    const awayCB = players.find((p) => p.id === 'away_CB')!;
+    const awayFWR = players.find((p) => p.id === 'away_FW_R')!;
+
+    // Attacking phase pushed deep into opponent half -> CB line & pocket capped at -9.0 (home) / +9.0 (away)
+    homeFW.x = 13.5;
+    homeFW.z = 4.0;
+    const atkBall = createInitialBall();
+    atkBall.x = 13.7;
+    atkBall.z = 4.0;
+    atkBall.lastTouchTeam = 'home';
+    atkBall.lastTouchPlayerId = homeFW.id;
+    const atkBlock = computeTeamBlockContext('home', players, atkBall, 1);
+    expect(atkBlock.cbLineX).toBeLessThanOrEqual(-HALF_L * 0.5 + 1e-6);
+    const cbPocket = findOpenAttackingPocket(homeCB, players, atkBall, 1, DEFAULT_BOOKGAME_CONFIG.outfieldAI.fwDualRunSpread);
+    expect(cbPocket.x).toBeLessThanOrEqual(-HALF_L * 0.5 + 1e-6);
+
+    // Defending phase with carrier facing home goal right on the touchline -> CB stays <= 9m from own goal & inside ±BOX_WIDTH*0.49
+    awayFWR.x = -6.0;
+    awayFWR.z = HALF_W - 0.8;
+    awayFWR.yaw = -Math.PI / 2; // facing home goal (-X)
+    const defBall = createInitialBall();
+    defBall.x = awayFWR.x - 0.2;
+    defBall.z = awayFWR.z;
+    defBall.lastTouchTeam = 'away';
+    defBall.lastTouchPlayerId = awayFWR.id;
+    const mark = getDefensiveMarkingTarget(homeCB, players, defBall, 1, true, true);
+    expect(mark.x).toBeLessThanOrEqual(-HALF_L * 0.5 + 1e-6);
+    expect(Math.abs(mark.z)).toBeLessThanOrEqual(BOX_WIDTH * 0.49 + 0.05);
+
+    // Symmetry check for Away attacking pocket (own goal at +HALF_L)
+    awayFWR.x = -13.0;
+    awayFWR.z = -3.0;
+    defBall.x = -13.2;
+    defBall.z = -3.0;
+    const awayPocket = findOpenAttackingPocket(awayCB, players, defBall, 1, DEFAULT_BOOKGAME_CONFIG.outfieldAI.fwDualRunSpread);
+    expect(awayPocket.x).toBeGreaterThanOrEqual(HALF_L * 0.5 - 1e-6);
+  });
+
+  it('v0.29.0: bouncing foot-height ball inside box triggers 1-touch VOLLEY_HEADER', () => {
+    const players = spawnRosterPlayers(DEFAULT_BOOKGAME_CONFIG.outfieldAI.visionFovDeg, () => 0.5);
+    const shooter = players.find((p) => p.id === 'home_FW_R')!;
+    const oppGK = players.find((p) => p.id === 'away_GK')!;
+    for (const p of players) {
+      if (p.role !== 'GK' && p.id !== shooter.id) {
+        p.x = -10.0;
+        p.z = p.team === 'home' ? -6.0 : 6.0;
+      }
+    }
+    shooter.x = HALF_L - 3.6;
+    shooter.z = 0.2;
+    shooter.yaw = Math.PI / 2;
+    oppGK.x = HALF_L - 1.2;
+    oppGK.z = -0.8;
+
+    const ball = createInitialBall();
+    ball.x = shooter.x + 0.28;
+    ball.y = 0.55;
+    ball.z = shooter.z;
+    ball.vy = -0.8;
+    ball.lastTouchTeam = 'away';
+    const h = createHooks();
+    updateOutfieldAI(
+      shooter,
+      players,
+      ball,
+      1,
+      25.0,
+      DEFAULT_BOOKGAME_CONFIG,
+      new LearningNotesStore([]),
+      createRuntime(),
+      1 / 60,
+      false,
+      h.hooks,
+      () => 0.5
+    );
+    expect(h.shootBall).toHaveBeenCalledTimes(1);
+    expect(h.shootBall.mock.calls[0][8]).toBe('VOLLEY_HEADER');
   });
 });
 

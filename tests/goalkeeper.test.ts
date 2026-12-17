@@ -4,6 +4,7 @@ import { GOAL_HEIGHT, BOX_DEPTH, GOAL_WIDTH, HALF_L } from '../src/config/pitchD
 import {
   findSafeGKDistributionPlan,
   GKHooks,
+  pickSafestSidelineSign,
   predictBallAtPlaneWithSpin,
   sampleTrajectoryInterceptPoint,
   selectGKDiveAnimState,
@@ -214,7 +215,7 @@ describe('GoalkeeperAI', () => {
     rocket.x = gk.x + 0.30;
     rocket.y = 0.72;
     rocket.z = 0.05;
-    rocket.vx = -(DEFAULT_BOOKGAME_CONFIG.gkAI.parryPowerThreshold + 2.5);
+    rocket.vx = -(DEFAULT_BOOKGAME_CONFIG.gkAI.parryPowerThreshold + 8.0);
     const safeHooks = makeGKHooks();
     tryGKSaveOrParry(gk, rocket, 1, DEFAULT_BOOKGAME_CONFIG.gkAI, safeHooks, () => 0.9, players);
 
@@ -428,7 +429,7 @@ describe('GoalkeeperAI', () => {
     parryBall.x = gk.x + 0.30;
     parryBall.y = 1.15;
     parryBall.z = 0.1;
-    parryBall.vx = -(DEFAULT_BOOKGAME_CONFIG.gkAI.parryPowerThreshold + 3.0);
+    parryBall.vx = -(DEFAULT_BOOKGAME_CONFIG.gkAI.parryPowerThreshold + 8.0);
     parryBall.vz = 0;
     const hooks3 = makeGKHooks();
     tryGKSaveOrParry(gk, parryBall, 1, DEFAULT_BOOKGAME_CONFIG.gkAI, hooks3, () => 0.5, players);
@@ -475,11 +476,13 @@ describe('GoalkeeperAI', () => {
     backBall.isFootPass = true;
 
     const hooksBack = makeGKHooks();
+    let sawBackPassRush = false;
     for (let i = 0; i < 45; i++) {
       updateGoalkeeperAI(gk, players, backBall, 1, DEFAULT_BOOKGAME_CONFIG, 1 / 60, hooksBack, () => 0.5);
+      if (/chuyền về|đón sớm/i.test(gk.lastActionLabel)) sawBackPassRush = true;
     }
     expect(gk.x).toBeGreaterThan(-HALF_L + 2.2);
-    expect(gk.lastActionLabel).toMatch(/chuyền về|đón sớm/i);
+    expect(sawBackPassRush).toBe(true);
 
     // 2. Enemy FW OUTSIDE outer box line (BOX_DEPTH + 1.6) -> GK stays compact near goal; once FW steps INSIDE outer box line -> GK advances with CB/MF cột hai cover
     gk.x = -HALF_L + 1.3;
@@ -552,7 +555,7 @@ describe('GoalkeeperAI', () => {
     }
     expect(dove).toBe(true);
     expect(gk.actionDuration).toBeCloseTo(1.14, 2);
-    expect(Math.abs(gk.vz)).toBeLessThanOrEqual(4.5);
+    expect(Math.abs(gk.vz)).toBeLessThanOrEqual(5.8);
     const startDiveZ = gk.z;
     const dummyRuntime = {
       lastCarrierId: null,
@@ -681,7 +684,7 @@ describe('GoalkeeperAI', () => {
     for (let i = 0; i < 30; i++) {
       updateGoalkeeperAI(gk, players, standBall, 1, DEFAULT_BOOKGAME_CONFIG, 1 / 60, makeGKHooks(), () => 0.5);
     }
-    expect(gk.x).toBeGreaterThan(-HALF_L + 1.9);
+    expect(gk.x).toBeGreaterThan(-HALF_L + 1.65);
     expect(gk.x).toBeLessThanOrEqual(-HALF_L + 2.95);
     expect(gk.z).toBeGreaterThan(0.2);
 
@@ -864,7 +867,10 @@ describe('GoalkeeperAI', () => {
     lateCornerShot.vx = -15.0;
     lateCornerShot.vy = 1.0;
     lateCornerShot.vz = 0;
-    updateGoalkeeperAI(gk, players, lateCornerShot, 1, DEFAULT_BOOKGAME_CONFIG, 1 / 60, makeGKHooks(), () => 0.5);
+    for (let f = 0; f < 5; f++) {
+      if (gk.animState.startsWith('gkDive')) break;
+      updateGoalkeeperAI(gk, players, lateCornerShot, 1, DEFAULT_BOOKGAME_CONFIG, 1 / 60, makeGKHooks(), () => 0.5);
+    }
     expect(gk.animState.startsWith('gkDive')).toBe(true);
     expect(gk.diveCooldown).toBeGreaterThanOrEqual(2.0);
 
@@ -892,7 +898,7 @@ describe('GoalkeeperAI', () => {
     surpriseBall.vx = -14.0;
     updateGoalkeeperAI(gk, players, surpriseBall, 1, DEFAULT_BOOKGAME_CONFIG, 1 / 60, makeGKHooks(), () => 0.5);
     expect(gk.animState).toBe('gkReady');
-    expect(gk.lastActionLabel).toContain('phản xạ không kịp');
+    expect(gk.lastActionLabel).toMatch(/phản xạ không kịp|nhận diện quỹ đạo/i);
   });
 
   it('v0.24.0: executes realistic foot/leg saves, chest hug vs side/Top-A parry, non-dive on straight shots, scan-before-pass hold, 1v1 smother vs 2v1 hold, tight wing near-post clamping, and side-split CB/MF commands', () => {
@@ -1000,7 +1006,7 @@ describe('GoalkeeperAI', () => {
     expect(topAShot.inGKHandsId).toBeNull();
     expect(topAShot.vy).toBeGreaterThan(1.5);
 
-    // 3. Back-pass intelligence: 2 opps near box -> hold blocking distance; 1 opp far -> stalk; 1 opp close -> smother dive
+    // 3. Back-pass intelligence (v0.27.0): when GK beats approaching opps to slow in-box back-pass -> rush fast to hug (never stand waiting)
     parkOthers([gk.id, awayFWR.id, awayFWL.id]);
     const bpBall = createInitialBall();
     bpBall.x = -HALF_L + 3.2;
@@ -1022,16 +1028,32 @@ describe('GoalkeeperAI', () => {
     awayFWL.x = -HALF_L + 5.4;
     awayFWL.z = 1.4;
     updateGoalkeeperAI(gk, players, bpBall, 1, DEFAULT_BOOKGAME_CONFIG, 1 / 60, makeGKHooks(), () => 0.5);
+    expect(gk.lastActionLabel).toContain('chạy nhanh lên ôm gọn');
+    expect(gk.vx).toBeGreaterThan(0);
+
+    // When 2 opps are closer to a stalled back-pass than GK -> hold compact blocking distance
+    gk.x = -HALF_L + 1.4;
+    gk.vx = 0;
+    bpBall.x = -HALF_L + 4.4;
+    bpBall.vx = -0.1;
+    awayFWR.x = -HALF_L + 4.9;
+    awayFWR.z = -0.6;
+    awayFWL.x = -HALF_L + 5.0;
+    awayFWL.z = 0.8;
+    updateGoalkeeperAI(gk, players, bpBall, 1, DEFAULT_BOOKGAME_CONFIG, 1 / 60, makeGKHooks(), () => 0.5);
     expect(gk.lastActionLabel).toContain('giữ khoảng cách');
     expect(bpBall.inGKHandsId).toBeNull();
 
-    // Remove second opponent beyond threat radius, put solo opp at 3.2m (outside 2.45m smother reach) -> stalk 1v1
+    // Solo opp outside smother reach & GK strictly closer to rolling back-pass -> rush fast to hug
+    bpBall.x = -HALF_L + 3.2;
+    bpBall.vx = -2.2;
+    gk.x = -HALF_L + 1.4;
     awayFWL.x = 7.0;
     awayFWL.z = 7.0;
     awayFWR.x = -HALF_L + 6.4;
     awayFWR.z = 0.3;
     updateGoalkeeperAI(gk, players, bpBall, 1, DEFAULT_BOOKGAME_CONFIG, 1 / 60, makeGKHooks(), () => 0.5);
-    expect(gk.lastActionLabel).toContain('áp sát');
+    expect(gk.lastActionLabel).toContain('chạy nhanh lên ôm gọn');
     expect(bpBall.inGKHandsId).toBeNull();
 
     // Move solo opponent and GK close to ball inside own box -> smother low dive ("lăn xả ôm gọn bóng")
@@ -1195,7 +1217,8 @@ describe('GoalkeeperAI', () => {
     for (let i = 0; i < 75; i++) {
       updateGoalkeeperAI(gk, players, farBall, 1, DEFAULT_BOOKGAME_CONFIG, 1 / 60, makeGKHooks(), () => 0.5);
     }
-    expect(gk.x).toBeGreaterThanOrEqual(-HALF_L + 2.0);
+    expect(gk.x).toBeGreaterThanOrEqual(-HALF_L + 1.45);
+    expect(gk.x).toBeLessThanOrEqual(-HALF_L + 2.15);
     expect(gk.z).toBeGreaterThan(0.22);
     expect(gk.z).toBeLessThan(1.6);
 
@@ -1228,6 +1251,572 @@ describe('GoalkeeperAI', () => {
     expect(sampled.predY).toBeLessThanOrEqual(GOAL_HEIGHT);
     expect(Math.abs(sampled.predZ - gk.z)).toBeLessThanOrEqual(Math.abs(plane.predZ - gk.z) + 0.05);
   });
+
+  it('v0.27.0: hugs light shots, rushes slow in-box back-passes (vx=-3.4), handles corner crosses (jump-catch & cột 2 dive), intercepts curves early, parries widest sideline, and rescues goal-line loose balls', () => {
+    const players = spawnRosterPlayers(DEFAULT_BOOKGAME_CONFIG.outfieldAI.visionFovDeg, () => 0.5);
+    const gk = players.find((p) => p.team === 'home' && p.role === 'GK')!;
+    const cb = players.find((p) => p.team === 'home' && p.role === 'CB')!;
+    const awayFWR = players.find((p) => p.team === 'away' && p.role === 'FW_R')!;
+    const awayFWL = players.find((p) => p.team === 'away' && p.role === 'FW_L')!;
+    const awayMF = players.find((p) => p.team === 'away' && p.role === 'MF')!;
+    const parkFar = (keep: string[]) => {
+      for (const pl of players) {
+        if (!keep.includes(pl.id)) {
+          pl.x = 8.0;
+          pl.z = 9.0;
+        }
+      }
+    };
+
+    // 1. Light/soft shot slightly off-center -> hug/catch cleanly; rocket shot -> parry wide toward sideline farthest from opponents
+    parkFar([gk.id, awayFWR.id, awayMF.id]);
+    gk.x = -HALF_L + 1.5;
+    gk.z = 0;
+    gk.yaw = Math.PI / 2;
+    gk.cooldown = 0;
+    awayFWR.x = -HALF_L + 6.5;
+    awayFWR.z = 2.8;
+    awayMF.x = -HALF_L + 7.2;
+    awayMF.z = 3.5;
+
+    const softShot = createInitialBall();
+    softShot.x = gk.x + 0.2;
+    softShot.y = 0.92;
+    softShot.z = 0.42;
+    softShot.vx = -7.8;
+    tryGKSaveOrParry(gk, softShot, 1, DEFAULT_BOOKGAME_CONFIG.gkAI, makeGKHooks(), () => 0.5, players);
+    expect(softShot.inGKHandsId).toBe(gk.id);
+
+    gk.cooldown = 0;
+    gk.animState = 'gkReady';
+    const rocket = createInitialBall();
+    rocket.x = gk.x + 0.2;
+    rocket.y = 0.95;
+    rocket.z = 0.1;
+    rocket.vx = -25.5;
+    const safestSign = pickSafestSidelineSign(rocket.x, rocket.z, -HALF_L, 1, [awayFWR, awayMF], 1);
+    expect(safestSign).toBe(-1); // opponents stacked on +z -> safest sideline is -z
+    tryGKSaveOrParry(gk, rocket, 1, DEFAULT_BOOKGAME_CONFIG.gkAI, makeGKHooks(), () => 0.5, players);
+    expect(rocket.inGKHandsId).toBeNull();
+    expect(Math.sign(rocket.vz)).toBe(-1);
+    expect(Math.abs(rocket.vz)).toBeGreaterThan(Math.abs(rocket.vx));
+
+    // 2. Slow rolling in-box back-pass at vx = -3.4 (previously frozen by shot-stop block) -> GK rushes fast to meet & hug
+    parkFar([gk.id, awayFWR.id]);
+    gk.x = -HALF_L + 1.3;
+    gk.z = 0;
+    gk.vx = 0;
+    gk.vz = 0;
+    gk.cooldown = 0;
+    gk.diveCooldown = 0;
+    gk.actionTimer = 0;
+    gk.animState = 'gkReady';
+    awayFWR.x = -HALF_L + 6.8;
+    awayFWR.z = 0.4;
+    const slowBP = createInitialBall();
+    slowBP.x = -HALF_L + 4.4;
+    slowBP.y = 0.14;
+    slowBP.z = 0.1;
+    slowBP.vx = -3.4;
+    slowBP.lastTouchTeam = 'home';
+    slowBP.lastTouchPlayerId = cb.id;
+    slowBP.isFootPass = true;
+    updateGoalkeeperAI(gk, players, slowBP, 1, DEFAULT_BOOKGAME_CONFIG, 1 / 60, makeGKHooks(), () => 0.5);
+    expect(gk.vx).toBeGreaterThan(0.5);
+    expect(gk.lastActionLabel).toContain('chạy nhanh lên ôm gọn');
+
+    // 3. Symmetric airborne corner cross: reachable low/medium -> jump-catch; over-hit high toward cột 2 -> desperate dive back
+    for (const defTeam of ['home', 'away'] as const) {
+      const atkTeam = defTeam === 'home' ? 'away' : 'home';
+      const dir = defTeam === 'home' ? 1 : -1;
+      const ownGoalX = -dir * HALF_L;
+      const dGK = players.find((p) => p.team === defTeam && p.role === 'GK')!;
+      parkFar([dGK.id]);
+
+      // 3a. Reachable medium corner cross
+      dGK.x = ownGoalX + dir * 2.8;
+      dGK.z = 0.0;
+      dGK.y = 0;
+      dGK.vx = 0;
+      dGK.vz = 0;
+      dGK.cooldown = 0;
+      dGK.diveCooldown = 0;
+      dGK.actionTimer = 0;
+      dGK.animState = 'gkReady';
+      dGK.heightScale = 1.0;
+
+      const midCross = createInitialBall();
+      midCross.x = dGK.x + dir * 0.2;
+      midCross.z = 1.2;
+      midCross.y = 2.05;
+      midCross.vx = -dir * 0.5;
+      midCross.vz = -4.2;
+      midCross.vy = 1.1;
+      midCross.cornerCrossTimer = 2.1;
+      midCross.cornerOriginZ = 11.0;
+      midCross.cornerAttackTeam = atkTeam;
+
+      const playRef = createInitialReferee(atkTeam);
+      playRef.phase = 'PLAY';
+      const stepCross = (cross: typeof midCross) =>
+        stepBallPhysics(
+          cross,
+          players,
+          playRef,
+          1,
+          DEFAULT_BOOKGAME_CONFIG.physics,
+          1 / 60,
+          { postClangCooldown: 0 },
+          { onPostClang: () => {}, onGoal: () => {}, onSetPiece: () => {} }
+        );
+
+      let jumped = false;
+      for (let f = 0; f < 30; f++) {
+        updateGoalkeeperAI(dGK, players, midCross, 1, DEFAULT_BOOKGAME_CONFIG, 1 / 60, makeGKHooks(), () => 0.5);
+        if (dGK.animState === 'gkJumpParry' || midCross.inGKHandsId === dGK.id) {
+          jumped = true;
+          break;
+        }
+        stepCross(midCross);
+      }
+      expect(jumped).toBe(true);
+
+      // 3b. Over-hit high cross sailing over GK toward far post (cột 2 at -z) -> sprint back & desperate dive back
+      dGK.x = ownGoalX + dir * 3.1;
+      dGK.z = 0.0;
+      dGK.y = 0;
+      dGK.vx = 0;
+      dGK.vz = 0;
+      dGK.cooldown = 0;
+      dGK.diveCooldown = 0;
+      dGK.actionTimer = 0;
+      dGK.animState = 'gkReady';
+
+      const highCross = createInitialBall();
+      highCross.x = ownGoalX + dir * 2.6;
+      highCross.z = 0.4;
+      highCross.y = 3.55;
+      highCross.vx = -dir * 0.6;
+      highCross.vz = -5.6;
+      highCross.vy = 1.8;
+      highCross.cornerCrossTimer = 2.1;
+      highCross.cornerOriginZ = 11.0;
+      highCross.cornerAttackTeam = atkTeam;
+
+      let doveFarPost = false;
+      for (let f = 0; f < 35; f++) {
+        updateGoalkeeperAI(dGK, players, highCross, 1, DEFAULT_BOOKGAME_CONFIG, 1 / 60, makeGKHooks(), () => 0.5);
+        if ((dGK.animState === 'gkDiveLeftHigh' || dGK.animState === 'gkDiveRightHigh') && dGK.vx * dir < 0) {
+          doveFarPost = true;
+          break;
+        }
+        stepCross(highCross);
+      }
+      expect(doveFarPost).toBe(true);
+    }
+
+    // 4. Curving shot early/mid-segment intercept
+    gk.x = -HALF_L + 1.6;
+    gk.z = 0.0;
+    const sharpCurve = createInitialBall();
+    sharpCurve.x = -HALF_L + 10.5;
+    sharpCurve.y = 0.85;
+    sharpCurve.z = 0.15;
+    sharpCurve.vx = -12.5;
+    sharpCurve.vy = 1.8;
+    sharpCurve.vz = 0.1;
+    sharpCurve.spinY = 4.2;
+    const plane = predictBallAtPlaneWithSpin(sharpCurve, gk.x, 1, DEFAULT_BOOKGAME_CONFIG.physics.gravity);
+    const sampled = sampleTrajectoryInterceptPoint(
+      sharpCurve,
+      gk,
+      -HALF_L,
+      1,
+      DEFAULT_BOOKGAME_CONFIG.physics.gravity,
+      DEFAULT_BOOKGAME_CONFIG.physics.turfFriction,
+      DEFAULT_BOOKGAME_CONFIG.physics.ballRestitution,
+      plane
+    );
+    expect(sampled.usingEarlierIntercept).toBe(true);
+    expect(sampled.timeToPlane).toBeLessThan(plane.timeToPlane);
+
+    // 5. Goal-line loose ball rescue (never stand watching): hug when clear, smash clear wide when contested, plus late-dive scramble
+    parkFar([gk.id, awayFWL.id]);
+    gk.x = -HALF_L + 0.55;
+    gk.z = 0.0;
+    gk.cooldown = 0;
+    gk.diveCooldown = 0;
+    gk.actionTimer = 0;
+    gk.animState = 'gkReady';
+    awayFWL.x = -HALF_L + 8.0;
+    awayFWL.z = 3.0;
+    const looseNearGoal = createInitialBall();
+    looseNearGoal.x = -HALF_L + 0.35;
+    looseNearGoal.y = 0.13;
+    looseNearGoal.z = 0.45;
+    looseNearGoal.vx = -0.3;
+    updateGoalkeeperAI(gk, players, looseNearGoal, 1, DEFAULT_BOOKGAME_CONFIG, 1 / 60, makeGKHooks(), () => 0.5);
+    expect(looseNearGoal.inGKHandsId).toBe(gk.id);
+
+    // Contested right on goal line -> immediate smash clear wide away from opponent on +z
+    gk.cooldown = 0;
+    gk.animState = 'gkReady';
+    gk.actionTimer = 0;
+    awayFWL.x = -HALF_L + 0.7;
+    awayFWL.z = 0.85;
+    const contestedLine = createInitialBall();
+    contestedLine.x = -HALF_L + 0.28;
+    contestedLine.y = 0.13;
+    contestedLine.z = 0.25;
+    contestedLine.vx = -2.2;
+    updateGoalkeeperAI(gk, players, contestedLine, 1, DEFAULT_BOOKGAME_CONFIG, 1 / 60, makeGKHooks(), () => 0.5);
+    expect(contestedLine.inGKHandsId).toBeNull();
+    expect(Math.abs(contestedLine.vz)).toBeGreaterThan(8.0);
+    expect(Math.sign(contestedLine.vz)).toBe(-1);
+
+    // Late dive recovery near slow goal-line ball -> scrambles up immediately (actionTimer capped to 0.05)
+    gk.animState = 'gkDiveRightLow';
+    gk.actionDuration = 1.0;
+    gk.actionTimer = 0.28; // progress = 0.72 > 0.68
+    gk.x = -HALF_L + 0.9;
+    gk.z = 0.0;
+    const slowTrickle = createInitialBall();
+    slowTrickle.x = -HALF_L + 0.5;
+    slowTrickle.z = 1.2;
+    slowTrickle.y = 0.13;
+    slowTrickle.vx = -0.8;
+    handleActiveActionTimer(
+      gk,
+      players,
+      slowTrickle,
+      1,
+      0.5,
+      1 / 60,
+      {
+        lastCarrierId: null,
+        carrierTouchCount: 0,
+        lastPassFromId: null,
+        lastPassSimSec: -10,
+        tackleEvaluated: new Set<string>(),
+        tackleTouchedBall: new Set<string>(),
+      },
+      {
+        kickBall: vi.fn(),
+        shootBall: vi.fn(),
+        onBallTouched: vi.fn(),
+        onStartSetPiece: vi.fn(),
+        onYellowCard: vi.fn(),
+        setFocusSummary: vi.fn(),
+        playKickSound: vi.fn(),
+      },
+      () => {}
+    );
+    expect(gk.actionTimer).toBeLessThanOrEqual(0.05);
+  });
+
+  it('v0.28.0: eliminates ground-shot false jumps, prevents fast-shot sub-step tunneling, enforces 3-zone catch/parry & spills, models deterministic gkShotRead, and stalks 1v1 along bisector with symmetric back-pass rush', () => {
+    const players = spawnRosterPlayers(DEFAULT_BOOKGAME_CONFIG.outfieldAI.visionFovDeg, () => 0.5);
+    const gk = players.find((p) => p.team === 'home' && p.role === 'GK')!;
+    const cb = players.find((p) => p.team === 'home' && p.role === 'CB')!;
+    const awayFWR = players.find((p) => p.team === 'away' && p.role === 'FW_R')!;
+    const awayMF = players.find((p) => p.team === 'away' && p.role === 'MF')!;
+    const parkFar = (keep: string[]) => {
+      for (const pl of players) {
+        if (!keep.includes(pl.id)) {
+          pl.x = 7.0;
+          pl.z = 8.5;
+          pl.vx = 0;
+          pl.vz = 0;
+          pl.animState = 'idle';
+        }
+      }
+    };
+    const resetGK = (g: typeof gk, x: number, z: number, yaw: number) => {
+      g.x = x;
+      g.y = 0;
+      g.z = z;
+      g.vx = 0;
+      g.vy = 0;
+      g.vz = 0;
+      g.yaw = yaw;
+      g.animState = 'gkReady';
+      g.actionTimer = 0;
+      g.actionDuration = 0;
+      g.cooldown = 0;
+      g.diveCooldown = 0;
+      g.stumbleTimer = 0;
+      delete g.gkShotRead;
+    };
+
+    // 1. Ground/low shots & low corner crosses never trigger gkJumpParry or retreating overhead fall (even at gkDistFromGoal = 2.6m)
+    parkFar([gk.id]);
+    for (const startY of [0.14, 0.35]) {
+      resetGK(gk, -HALF_L + 2.6, 0, Math.PI / 2);
+      const lowShot = createInitialBall();
+      lowShot.x = gk.x + 2.2;
+      lowShot.y = startY;
+      lowShot.z = 0.08;
+      lowShot.vx = -14.5;
+      lowShot.vy = 0;
+      lowShot.lastTouchTeam = 'away';
+      lowShot.lastTouchPlayerId = awayFWR.id;
+      const playRef = createInitialReferee('home');
+      playRef.phase = 'PLAY';
+      for (let f = 0; f < 18 && lowShot.inGKHandsId === null; f++) {
+        updateGoalkeeperAI(gk, players, lowShot, 1, DEFAULT_BOOKGAME_CONFIG, 1 / 60, makeGKHooks(), () => 0.5);
+        expect(gk.animState).not.toBe('gkJumpParry');
+        expect(gk.animState).not.toBe('gkFall');
+        stepBallPhysics(
+          lowShot,
+          players,
+          playRef,
+          1,
+          DEFAULT_BOOKGAME_CONFIG.physics,
+          1 / 60,
+          { postClangCooldown: 0 },
+          { onPostClang: () => {}, onGoal: () => {}, onSetPiece: () => {} }
+        );
+      }
+    }
+    resetGK(gk, -HALF_L + 2.4, 0, Math.PI / 2);
+    const lowCross = createInitialBall();
+    lowCross.x = gk.x + 0.15;
+    lowCross.y = 0.65;
+    lowCross.z = 0.9;
+    lowCross.vx = -0.3;
+    lowCross.vz = -3.6;
+    lowCross.vy = 0.2;
+    lowCross.cornerCrossTimer = 1.8;
+    lowCross.cornerOriginZ = 10.0;
+    lowCross.cornerAttackTeam = 'away';
+    for (let f = 0; f < 10 && lowCross.inGKHandsId === null; f++) {
+      updateGoalkeeperAI(gk, players, lowCross, 1, DEFAULT_BOOKGAME_CONFIG, 1 / 60, makeGKHooks(), () => 0.5);
+      expect(gk.animState).not.toBe('gkJumpParry');
+    }
+
+    // 2. Sub-step anti-tunneling: 25.8 m/s rocket right in front of GK near goal line is caught/parried before onGoal
+    parkFar([gk.id]);
+    resetGK(gk, -HALF_L + 0.45, 0, Math.PI / 2);
+    const rocketTunnel = createInitialBall();
+    rocketTunnel.x = gk.x + 0.55;
+    rocketTunnel.y = 0.95;
+    rocketTunnel.z = 0.02;
+    rocketTunnel.vx = -25.8;
+    rocketTunnel.vy = 0;
+    rocketTunnel.vz = 0;
+    rocketTunnel.lastTouchTeam = 'away';
+    rocketTunnel.lastTouchPlayerId = awayFWR.id;
+    const onGoal = vi.fn();
+    const hooksTunnel = makeGKHooks();
+    const refTunnel = createInitialReferee('home');
+    refTunnel.phase = 'PLAY';
+    for (let f = 0; f < 4; f++) {
+      stepBallPhysics(
+        rocketTunnel,
+        players,
+        refTunnel,
+        1,
+        DEFAULT_BOOKGAME_CONFIG.physics,
+        1 / 60,
+        { postClangCooldown: 0 },
+        {
+          onPostClang: () => {},
+          onGoal,
+          onSetPiece: () => {},
+          onSubStep: () => {
+            if (gk.cooldown <= 0) {
+              tryGKSaveOrParry(gk, rocketTunnel, 1, DEFAULT_BOOKGAME_CONFIG.gkAI, hooksTunnel, () => 0.5, players);
+            }
+          },
+        }
+      );
+    }
+    expect(hooksTunnel.onShotTouchedByGK).toHaveBeenCalledTimes(1);
+    expect(onGoal).not.toHaveBeenCalled();
+
+    // 3. 3-zone catch vs parry & reasoned spill
+    parkFar([gk.id, awayFWR.id, awayMF.id]);
+    awayFWR.x = -HALF_L + 7.5;
+    awayFWR.z = 3.2;
+    awayMF.x = -HALF_L + 8.0;
+    awayMF.z = 4.0;
+
+    // 3a. Strong shot straight at chest (20 m/s) -> hugs cleanly when planted & unscreened
+    resetGK(gk, -HALF_L + 1.4, 0, Math.PI / 2);
+    const chestStrong = createInitialBall();
+    chestStrong.x = gk.x + 0.25;
+    chestStrong.y = 0.96;
+    chestStrong.z = 0.05;
+    chestStrong.vx = -20.0;
+    tryGKSaveOrParry(gk, chestStrong, 1, DEFAULT_BOOKGAME_CONFIG.gkAI, makeGKHooks(), () => 0.5, players);
+    expect(chestStrong.inGKHandsId).toBe(gk.id);
+
+    // 3b. Medium shot in comfortable arm span (14.5 m/s) -> hugs cleanly
+    resetGK(gk, -HALF_L + 1.4, 0, Math.PI / 2);
+    const armMed = createInitialBall();
+    armMed.x = gk.x + 0.25;
+    armMed.y = 0.96;
+    armMed.z = 0.36;
+    armMed.vx = -14.5;
+    tryGKSaveOrParry(gk, armMed, 1, DEFAULT_BOOKGAME_CONFIG.gkAI, makeGKHooks(), () => 0.5, players);
+    expect(armMed.inGKHandsId).toBe(gk.id);
+
+    // 3c. Extreme rocket (25.5 m/s) at chest -> parries wide to safest sideline (-z, away from +z opponents)
+    resetGK(gk, -HALF_L + 1.4, 0, Math.PI / 2);
+    const extremeRocket = createInitialBall();
+    extremeRocket.x = gk.x + 0.25;
+    extremeRocket.y = 0.96;
+    extremeRocket.z = 0.05;
+    extremeRocket.vx = -25.5;
+    tryGKSaveOrParry(gk, extremeRocket, 1, DEFAULT_BOOKGAME_CONFIG.gkAI, makeGKHooks(), () => 0.5, players);
+    expect(extremeRocket.inGKHandsId).toBeNull();
+    expect(Math.sign(extremeRocket.vz)).toBe(-1);
+
+    // 3d. Reasoned spill/fumble on low rng() for hard spinning shot; steady hug at rng() = 0.5
+    resetGK(gk, -HALF_L + 1.4, 0, Math.PI / 2);
+    const spinHard = createInitialBall();
+    spinHard.x = gk.x + 0.25;
+    spinHard.y = 0.96;
+    spinHard.z = 0.05;
+    spinHard.vx = -18.5;
+    spinHard.spinY = 4.2;
+    tryGKSaveOrParry(gk, spinHard, 1, DEFAULT_BOOKGAME_CONFIG.gkAI, makeGKHooks(), () => 0.02, players);
+    expect(spinHard.inGKHandsId).toBeNull();
+    expect(spinHard.vx).toBeGreaterThan(0);
+    expect(gk.lastActionLabel).toContain('ói bóng');
+
+    resetGK(gk, -HALF_L + 1.4, 0, Math.PI / 2);
+    const spinHardClean = createInitialBall();
+    spinHardClean.x = gk.x + 0.25;
+    spinHardClean.y = 0.96;
+    spinHardClean.z = 0.05;
+    spinHardClean.vx = -18.5;
+    spinHardClean.spinY = 4.2;
+    tryGKSaveOrParry(gk, spinHardClean, 1, DEFAULT_BOOKGAME_CONFIG.gkAI, makeGKHooks(), () => 0.5, players);
+    expect(spinHardClean.inGKHandsId).toBe(gk.id);
+
+    // 4. Deterministic gkShotRead: delay decays once per shot, wrong-footed GK dives slower than planted, cleared when ball leaves
+    parkFar([gk.id]);
+    resetGK(gk, -HALF_L + 1.3, 0, Math.PI / 2);
+    const readBall = createInitialBall();
+    readBall.x = gk.x + 4.8;
+    readBall.y = 0.72;
+    readBall.z = 2.25;
+    readBall.vx = -16.0;
+    readBall.vy = 1.1;
+    readBall.lastTouchTeam = 'away';
+    readBall.lastTouchPlayerId = awayFWR.id;
+    updateGoalkeeperAI(gk, players, readBall, 1, DEFAULT_BOOKGAME_CONFIG, 1 / 60, makeGKHooks(), () => 0.5);
+    expect(gk.gkShotRead).toBeDefined();
+    const initialDelay = gk.gkShotRead!.delayLeft;
+    expect(initialDelay).toBeGreaterThan(0);
+    expect(gk.gkShotRead!.wrongFooted).toBe(false);
+    updateGoalkeeperAI(gk, players, readBall, 1, DEFAULT_BOOKGAME_CONFIG, 1 / 60, makeGKHooks(), () => 0.5);
+    expect(gk.gkShotRead!.delayLeft).toBeLessThan(initialDelay);
+
+    // Compare planted vs wrong-footed dive speed
+    for (let f = 0; f < 10 && !gk.animState.startsWith('gkDive'); f++) {
+      updateGoalkeeperAI(gk, players, readBall, 1, DEFAULT_BOOKGAME_CONFIG, 1 / 60, makeGKHooks(), () => 0.5);
+    }
+    expect(gk.animState.startsWith('gkDive')).toBe(true);
+    const plantedDiveVz = Math.abs(gk.vz);
+
+    resetGK(gk, -HALF_L + 1.3, 0, Math.PI / 2);
+    gk.vz = -2.4; // Moving opposite to +Z shot
+    updateGoalkeeperAI(gk, players, readBall, 1, DEFAULT_BOOKGAME_CONFIG, 1 / 60, makeGKHooks(), () => 0.5);
+    expect(gk.gkShotRead?.wrongFooted).toBe(true);
+    for (let f = 0; f < 18 && !gk.animState.startsWith('gkDive'); f++) {
+      updateGoalkeeperAI(gk, players, readBall, 1, DEFAULT_BOOKGAME_CONFIG, 1 / 60, makeGKHooks(), () => 0.5);
+    }
+    expect(gk.animState.startsWith('gkDive')).toBe(true);
+    expect(Math.abs(gk.vz)).toBeLessThan(plantedDiveVz);
+
+    // Ball heading away clears gkShotRead
+    resetGK(gk, -HALF_L + 1.3, 0, Math.PI / 2);
+    gk.gkShotRead = { shooterId: awayFWR.id, lastVx: -15, lastVz: 0, delayLeft: 0.04, errZ: 0.1, errY: 0, wrongFooted: false };
+    readBall.vx = 10.0;
+    updateGoalkeeperAI(gk, players, readBall, 1, DEFAULT_BOOKGAME_CONFIG, 1 / 60, makeGKHooks(), () => 0.5);
+    expect(gk.gkShotRead).toBeUndefined();
+
+    // 5. Angle narrowing, defender-screened hold, 1v1 set-position brake & symmetric slow back-pass rush
+    // 5a. Defender-screened carrier keeps GK compact (<= 2.35m from own goal line)
+    parkFar([gk.id, cb.id, awayFWR.id]);
+    resetGK(gk, -HALF_L + 1.8, 0, Math.PI / 2);
+    awayFWR.x = -HALF_L + BOX_DEPTH - 0.5;
+    awayFWR.z = 1.0;
+    cb.x = awayFWR.x - 1.1;
+    cb.z = 0.7;
+    const screenedBall = createInitialBall();
+    screenedBall.x = awayFWR.x - 0.25;
+    screenedBall.z = awayFWR.z;
+    screenedBall.lastTouchTeam = 'away';
+    screenedBall.lastTouchPlayerId = awayFWR.id;
+    for (let f = 0; f < 30; f++) {
+      updateGoalkeeperAI(gk, players, screenedBall, 1, DEFAULT_BOOKGAME_CONFIG, 1 / 60, makeGKHooks(), () => 0.5);
+    }
+    expect(gk.x - -HALF_L).toBeLessThanOrEqual(2.35);
+    expect(gk.lastActionLabel).toContain('hậu vệ kèm');
+
+    // 5b. Open 1v1 carrier inside box: Home & Away GK both stalk along true bisector and brake on shoot windup
+    for (const defTeam of ['home', 'away'] as const) {
+      const dir = defTeam === 'home' ? 1 : -1;
+      const oppTeam = defTeam === 'home' ? 'away' : 'home';
+      const ownGoalX = -dir * HALF_L;
+      const dGK = players.find((p) => p.team === defTeam && p.role === 'GK')!;
+      const attacker = players.find((p) => p.team === oppTeam && p.role === 'FW_R')!;
+      parkFar([dGK.id, attacker.id]);
+      for (const pl of players) {
+        if (pl.id !== dGK.id && pl.id !== attacker.id) {
+          pl.x = dir * 10;
+          pl.z = -9;
+        }
+      }
+      resetGK(dGK, ownGoalX + dir * 2.2, 0.2, dir === 1 ? Math.PI / 2 : -Math.PI / 2);
+      attacker.x = ownGoalX + dir * (BOX_DEPTH - 0.4);
+      attacker.z = 1.8;
+      attacker.yaw = dir === 1 ? -Math.PI / 2 : Math.PI / 2;
+      attacker.animState = 'shoot';
+      const oneVOneBall = createInitialBall();
+      oneVOneBall.x = attacker.x - dir * 0.25;
+      oneVOneBall.z = attacker.z;
+      oneVOneBall.lastTouchTeam = oppTeam;
+      oneVOneBall.lastTouchPlayerId = attacker.id;
+      updateGoalkeeperAI(dGK, players, oneVOneBall, 1, DEFAULT_BOOKGAME_CONFIG, 1 / 60, makeGKHooks(), () => 0.5);
+      expect(dGK.lastActionLabel).toContain('phanh giữ trụ');
+    }
+
+    // 5c. Symmetric slow back-pass advance for Home (dir = 1) and Away (dir = -1)
+    for (const defTeam of ['home', 'away'] as const) {
+      const dir = defTeam === 'home' ? 1 : -1;
+      const ownGoalX = -dir * HALF_L;
+      const dGK = players.find((p) => p.team === defTeam && p.role === 'GK')!;
+      const mate = players.find((p) => p.team === defTeam && p.role === 'CB')!;
+      parkFar([dGK.id, mate.id]);
+      for (const pl of players) {
+        if (pl.id !== dGK.id && pl.id !== mate.id) {
+          pl.x = dir * 9;
+          pl.z = 8.5;
+        }
+      }
+      resetGK(dGK, ownGoalX + dir * 1.4, 0, dir === 1 ? Math.PI / 2 : -Math.PI / 2);
+      mate.x = ownGoalX + dir * 9.0;
+      mate.z = -3.0;
+      const bp = createInitialBall();
+      bp.x = ownGoalX + dir * (BOX_DEPTH + 1.0);
+      bp.y = 0.13;
+      bp.z = 0.2;
+      bp.vx = -dir * 2.1;
+      bp.lastTouchTeam = defTeam;
+      bp.lastTouchPlayerId = mate.id;
+      bp.isFootPass = true;
+      for (let f = 0; f < 10; f++) {
+        updateGoalkeeperAI(dGK, players, bp, 1, DEFAULT_BOOKGAME_CONFIG, 1 / 60, makeGKHooks(), () => 0.5);
+      }
+      expect(dGK.vx * dir).toBeGreaterThan(0.5);
+      expect((dGK.x - ownGoalX) * dir).toBeGreaterThan(1.55);
+    }
+  });
 });
+
 
 

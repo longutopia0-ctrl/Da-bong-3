@@ -1,8 +1,17 @@
 import { describe, expect, it, vi } from 'vitest';
 import { DEFAULT_BOOKGAME_CONFIG } from '../src/config/bookGameDefaults';
 import { GOAL_DEPTH, GOAL_HEIGHT, GOAL_WIDTH, HALF_L, HALF_W } from '../src/config/pitchDimensions';
-import { BallPhysicsCallbacks, computeBallisticPassSpeed, stepBallPhysics } from '../src/engine/BallPhysics';
+import {
+  AIR_QUAD_DRAG,
+  BALL_STOP_SPEED,
+  BallPhysicsCallbacks,
+  computeAirDragFactor,
+  computeBallisticPassSpeed,
+  stepBallPhysics,
+} from '../src/engine/BallPhysics';
+import { FootballSimulation } from '../src/engine/FootballSimulation';
 import { createInitialBall, createInitialReferee } from '../src/engine/MatchSnapshot';
+import { SoundEngine } from '../src/engine/SoundEngine';
 import { normalizeAngle } from '../src/engine/mathUtils';
 
 describe('mathUtils & BallPhysics', () => {
@@ -193,5 +202,112 @@ describe('mathUtils & BallPhysics', () => {
     expect(loft.neededVy).toBeGreaterThan(5);
     expect(loft.horizSpeed).toBeGreaterThanOrEqual(5);
     expect(loft.horizSpeed).toBeLessThanOrEqual(16);
+  });
+
+  it('v0.29.0: zeroes velocity & spin on dead-ball lock, applies quadratic air drag, snaps slow rolls to exact zero, rebounds crossbar in PLAY, damps net impacts, and labels foot volleys', () => {
+    const noopCallbacks = {
+      onPostClang: vi.fn(),
+      onGoal: vi.fn(),
+      onSetPiece: vi.fn(),
+    };
+
+    // 1. Dead-ball set-piece / kickoff lock zeroes vx/vy/vz AND spinX/spinY/spinZ
+    for (const phase of ['KICKOFF', 'CORNER', 'THROW_IN'] as const) {
+      const deadBall = createInitialBall();
+      deadBall.vx = 5;
+      deadBall.vy = 2;
+      deadBall.vz = -4;
+      deadBall.spinX = 8;
+      deadBall.spinY = 6;
+      deadBall.spinZ = -7;
+      const ref = createInitialReferee('home');
+      ref.phase = phase;
+      ref.setPiecePos = { x: 0, y: deadBall.radius, z: 0 };
+      stepBallPhysics(deadBall, [], ref, 1, DEFAULT_BOOKGAME_CONFIG.physics, 1 / 60, { postClangCooldown: 0 }, noopCallbacks);
+      expect(deadBall.vx).toBe(0);
+      expect(deadBall.vy).toBe(0);
+      expect(deadBall.vz).toBe(0);
+      expect(deadBall.spinX).toBe(0);
+      expect(deadBall.spinY).toBe(0);
+      expect(deadBall.spinZ).toBe(0);
+    }
+
+    // 2. Quadratic air drag decelerates a 25 m/s shot proportionally faster than an 8 m/s pass
+    expect(AIR_QUAD_DRAG).toBeGreaterThan(0);
+    const fastFactor = computeAirDragFactor(25, 0, 0.25);
+    const slowFactor = computeAirDragFactor(8, 0, 0.25);
+    expect(fastFactor).toBeLessThan(slowFactor);
+
+    // 3. Slow rolling ball snaps to exact 0 velocity & spin (dead-stop)
+    const slowBall = createInitialBall();
+    slowBall.y = slowBall.radius;
+    slowBall.vx = BALL_STOP_SPEED * 0.65;
+    slowBall.vz = 0.01;
+    slowBall.spinX = 0.4;
+    slowBall.spinZ = -0.3;
+    const playRef = createInitialReferee('home');
+    playRef.phase = 'PLAY';
+    for (let i = 0; i < 4; i++) {
+      stepBallPhysics(slowBall, [], playRef, 1, DEFAULT_BOOKGAME_CONFIG.physics, 1 / 60, { postClangCooldown: 0 }, noopCallbacks);
+    }
+    expect(slowBall.vx).toBe(0);
+    expect(slowBall.vz).toBe(0);
+    expect(slowBall.spinX).toBe(0);
+    expect(slowBall.spinZ).toBe(0);
+
+    // 4. Crossbar hit bouncing back into pitch applies tangential damping & keeps phase === 'PLAY'
+    const barBall = createInitialBall();
+    barBall.x = HALF_L - 0.16;
+    barBall.y = GOAL_HEIGHT;
+    barBall.z = 0;
+    barBall.vx = 18;
+    barBall.vz = 6;
+    const barRef = createInitialReferee('home');
+    barRef.phase = 'PLAY';
+    const onBarClang = vi.fn();
+    const onBarGoal = vi.fn();
+    const onBarSetPiece = vi.fn();
+    for (let i = 0; i < 4; i++) {
+      stepBallPhysics(barBall, [], barRef, 1, DEFAULT_BOOKGAME_CONFIG.physics, 1 / 60, { postClangCooldown: 0 }, {
+        onPostClang: onBarClang,
+        onGoal: onBarGoal,
+        onSetPiece: onBarSetPiece,
+      });
+    }
+    expect(onBarClang).toHaveBeenCalled();
+    expect(barRef.phase).toBe('PLAY');
+    expect(onBarGoal).not.toHaveBeenCalled();
+    expect(onBarSetPiece).not.toHaveBeenCalled();
+    expect(barBall.vx).toBeLessThan(0);
+    expect(Math.abs(barBall.vz)).toBeLessThan(5.95);
+
+    // 5. Net impact inside goal damps velocity strongly
+    const netBall = createInitialBall();
+    netBall.x = HALF_L + GOAL_DEPTH * 0.72;
+    netBall.y = 0.8;
+    netBall.z = 0.2;
+    netBall.vx = 16;
+    netBall.vz = 3;
+    const netRef = createInitialReferee('home');
+    netRef.phase = 'GOAL_CELEBRATION';
+    for (let i = 0; i < 12; i++) {
+      stepBallPhysics(netBall, [], netRef, 1, DEFAULT_BOOKGAME_CONFIG.physics, 1 / 60, { postClangCooldown: 0 }, noopCallbacks);
+    }
+    expect(Math.hypot(netBall.vx, netBall.vz)).toBeLessThan(8.5);
+
+    // 6. shootBall displays 'Sút vô-lê' label for VOLLEY_HEADER when headerType is omitted
+    const sim = new FootballSimulation(DEFAULT_BOOKGAME_CONFIG, new SoundEngine(), [], undefined, [], undefined, [], undefined, null, 2903);
+    const shooter = sim.players.find((p) => p.id === 'home_FW_R')!;
+    shooter.x = HALF_L - 4.0;
+    shooter.z = 0;
+    shooter.yaw = Math.PI / 2;
+    sim.ball.x = shooter.x + 0.25;
+    sim.ball.y = 0.62;
+    sim.ball.z = 0;
+    (sim as unknown as {
+      shootBall: (...args: unknown[]) => void;
+    }).shootBall(shooter, HALF_L, 0.8, 1.0, 20, 0.7, 'HIGH', 0, 'VOLLEY_HEADER', undefined, false, { isOneTouch: true });
+    expect(shooter.lastActionLabel).toContain('Sút vô-lê');
+    expect(sim.lastShot?.shotStyleLabel).toBe('Sút vô-lê');
   });
 });

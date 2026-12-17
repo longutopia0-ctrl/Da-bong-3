@@ -450,13 +450,16 @@ export default function App() {
       const b = sim.ball;
       ballMesh.position.set(b.x, b.y, b.z);
       ballShadow.position.set(b.x, 0.025, b.z);
-      const ballScale = Math.max(0.45, 1 - (b.y - b.radius) * 0.15);
+      const heightAboveTurf = Math.max(0, b.y - b.radius);
+      const ballScale = Math.max(0.45, 1 - heightAboveTurf * 0.14);
       ballShadow.scale.setScalar(ballScale);
+      (ballShadow.material as THREE.MeshBasicMaterial).opacity = Math.max(0.14, 0.42 - heightAboveTurf * 0.085);
 
       if (!isPausedNow || needsVisualSyncRef.current) {
         const animDt = isPausedNow ? 0.001 : visualDt;
         if (!isPausedNow) {
           ballMesh.rotation.x += b.spinX * visualDt;
+          ballMesh.rotation.y += b.spinY * visualDt * 2.2;
           ballMesh.rotation.z += b.spinZ * visualDt;
           updateGoalNets(b.x, b.y, b.z, Math.hypot(b.vx, b.vy, b.vz), visualDt);
         }

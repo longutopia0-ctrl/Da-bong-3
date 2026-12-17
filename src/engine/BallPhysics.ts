@@ -22,6 +22,7 @@ export interface BallPhysicsCallbacks {
   onPostClang: (isCrossbar: boolean) => void;
   onGoal: (scoringTeam: TeamId) => void;
   onSetPiece: (phase: MatchPhase, team: TeamId, x: number, z: number, label: string) => void;
+  onSubStep?: () => void;
 }
 
 export function applyPlayerGravity(p: PlayerEntity, gravity: number, dt: number) {
@@ -60,6 +61,14 @@ export function computeBallisticPassSpeed(
 }
 
 export const AIR_DRAG_RATE = -60 * Math.log(0.994);
+export const AIR_QUAD_DRAG = 0.0075;
+export const AIR_VY_DRAG_RATE = AIR_DRAG_RATE * 0.42;
+export const BALL_BOUNCE_MIN_VY = 0.65;
+export const BALL_STOP_SPEED = 0.075;
+
+export function computeAirDragFactor(vx: number, vz: number, subDt: number): number {
+  return Math.exp(-(AIR_DRAG_RATE + AIR_QUAD_DRAG * Math.hypot(vx, vz)) * subDt);
+}
 
 export function computeBallisticLoftPass(
   gravity: number,
@@ -126,10 +135,23 @@ function resolveSegmentCollision3D(
 
     const vn = b.vx * nx + b.vy * ny + b.vz * nz;
     if (vn < 0) {
-      const imp = (1 + restitution) * vn;
-      b.vx -= imp * nx;
-      b.vy -= imp * ny;
-      b.vz -= imp * nz;
+      const effRest = clamp(
+        restitution * (1.03 - Math.min(Math.abs(vn), 28) * 0.004),
+        restitution * 0.85,
+        0.82
+      );
+      const vnx = vn * nx;
+      const vny = vn * ny;
+      const vnz = vn * nz;
+      const vtx = b.vx - vnx;
+      const vty = b.vy - vny;
+      const vtz = b.vz - vnz;
+      const tangDamp = isMainPost ? 0.86 : 0.80;
+      b.vx = vtx * tangDamp - vnx * effRest;
+      b.vy = vty * tangDamp - vny * effRest;
+      b.vz = vtz * tangDamp - vnz * effRest;
+      const postTangSpin = clamp((vtx * nz - vtz * nx) * 0.14, -1.8, 1.8);
+      b.spinY = clamp(b.spinY * 0.65 + postTangSpin, -6.5, 6.5);
       if (isMainPost) {
         onMainPostHit(Math.abs(cy - GOAL_HEIGHT) < 0.18);
       }
@@ -200,14 +222,19 @@ function resolveGoalPostCollisions(
           const vxLocal = b.vx * side;
           const vn = vxLocal * backNu + b.vy * backNy;
           if ((cameFromInside && vn > 0) || (!cameFromInside && vn < 0)) {
-            const rest = cameFromInside ? 0.18 : 0.36;
+            const rest = cameFromInside ? 0.14 : 0.34;
             const newVn = -vn * rest;
-            const tangScale = cameFromInside ? 0.52 : 0.78;
+            const tangScale = cameFromInside ? 0.44 : 0.76;
             const tu = (vxLocal - vn * backNu) * tangScale;
             const ty = (b.vy - vn * backNy) * tangScale;
             b.vx = side * (tu + newVn * backNu);
             b.vy = ty + newVn * backNy;
-            b.vz *= cameFromInside ? 0.55 : 0.82;
+            b.vz *= cameFromInside ? 0.46 : 0.80;
+            b.spinY *= cameFromInside ? 0.45 : 0.78;
+            if (cameFromInside && Math.hypot(b.vx, b.vy, b.vz) < 0.30) {
+              b.vx *= 0.25;
+              b.vz *= 0.25;
+            }
           }
         }
       }
@@ -217,14 +244,15 @@ function resolveGoalPostCollisions(
       if (uCur >= 0.02 && uCur <= GOAL_TOP_DEPTH + b.radius * 0.4 && Math.abs(b.z) <= halfGW + 0.02) {
         if (prevY <= GOAL_HEIGHT && b.y > GOAL_HEIGHT - b.radius) {
           b.y = GOAL_HEIGHT - b.radius;
-          b.vy = -Math.abs(b.vy) * 0.2 - 0.12;
-          b.vx *= 0.62;
-          b.vz *= 0.62;
+          b.vy = -Math.abs(b.vy) * 0.16 - 0.10;
+          b.vx *= 0.54;
+          b.vz *= 0.54;
+          b.spinY *= 0.55;
         } else if (prevY > GOAL_HEIGHT && b.y < GOAL_HEIGHT + b.radius) {
           b.y = GOAL_HEIGHT + b.radius;
-          b.vy = Math.abs(b.vy) * 0.38 + 0.45;
-          b.vx *= 0.82;
-          b.vz *= 0.82;
+          b.vy = Math.abs(b.vy) * 0.36 + 0.42;
+          b.vx *= 0.80;
+          b.vz *= 0.80;
         }
       }
 
@@ -236,13 +264,14 @@ function resolveGoalPostCollisions(
           const wasInsideZ = prevZ * zSide < halfGW;
           if (wasInsideZ && b.z * zSide > halfGW - b.radius) {
             b.z = zSide * (halfGW - b.radius);
-            b.vz = -zSide * Math.abs(b.vz) * 0.22;
-            b.vx *= 0.62;
-            b.vy *= 0.72;
+            b.vz = -zSide * Math.abs(b.vz) * 0.18;
+            b.vx *= 0.54;
+            b.vy *= 0.66;
+            b.spinY *= 0.55;
           } else if (!wasInsideZ && b.z * zSide < halfGW + b.radius && b.z * zSide > halfGW - 0.55) {
             b.z = zSide * (halfGW + b.radius);
-            b.vz = zSide * (Math.abs(b.vz) * 0.36 + 0.25);
-            b.vx *= 0.80;
+            b.vz = zSide * (Math.abs(b.vz) * 0.34 + 0.22);
+            b.vx *= 0.78;
           }
         });
       }
@@ -335,6 +364,8 @@ export function stepBallPhysics(
   if (b.inGKHandsId) {
     b.passTargetId = null;
     b.passProtectTimer = 0;
+    b.cornerCrossTimer = 0;
+    b.cornerAttackTeam = null;
     const gk = players.find((p) => p.id === b.inGKHandsId);
     if (gk) {
       const fwdX = Math.sin(gk.yaw);
@@ -345,6 +376,9 @@ export function stepBallPhysics(
       b.vx = 0;
       b.vy = 0;
       b.vz = 0;
+      b.spinX = 0;
+      b.spinY = 0;
+      b.spinZ = 0;
       b.gkHoldTimer += dt;
       return;
     }
@@ -359,6 +393,14 @@ export function stepBallPhysics(
     }
   }
 
+  if (b.cornerCrossTimer && b.cornerCrossTimer > 0) {
+    b.cornerCrossTimer = Math.max(0, b.cornerCrossTimer - dt);
+    if (b.cornerCrossTimer <= 0 || (Math.hypot(b.vx, b.vz) < 2.0 && b.y <= b.radius + 0.08)) {
+      b.cornerCrossTimer = 0;
+      b.cornerAttackTeam = null;
+    }
+  }
+
   if (referee.phase !== 'PLAY' && referee.phase !== 'GOAL_CELEBRATION') {
     b.x = referee.setPiecePos.x;
     b.y = referee.setPiecePos.y;
@@ -366,6 +408,9 @@ export function stepBallPhysics(
     b.vx = 0;
     b.vy = 0;
     b.vz = 0;
+    b.spinX = 0;
+    b.spinY = 0;
+    b.spinZ = 0;
     return;
   }
 
@@ -374,7 +419,7 @@ export function stepBallPhysics(
   }
 
   const speed = Math.hypot(b.vx, b.vy, b.vz);
-  const subSteps = speed * dt > 0.06 ? 4 : 2;
+  const subSteps = speed > 21 ? 6 : speed * dt > 0.06 ? 4 : 2;
   const subDt = dt / subSteps;
 
   const handleMainPostHit = (isCrossbar: boolean) => {
@@ -402,29 +447,63 @@ export function stepBallPhysics(
 
     if (b.y <= b.radius) {
       b.y = b.radius;
-      if (b.vy < -1.1) {
-        b.vy = -b.vy * phys.ballRestitution;
+      if (b.vy < -BALL_BOUNCE_MIN_VY) {
+        b.vy = -b.vy * phys.ballRestitution * (Math.abs(b.vy) < 1.8 ? 0.88 : 1.0);
       } else {
         b.vy = 0;
       }
       const groundDamp = Math.pow(phys.turfFriction, subDt * 60);
       b.vx *= groundDamp;
       b.vz *= groundDamp;
+      if (b.vy === 0) {
+        const horizSpd = Math.hypot(b.vx, b.vz);
+        if (horizSpd < 1.8) {
+          const rollSlow = Math.pow(0.955, subDt * 60);
+          b.vx *= rollSlow;
+          b.vz *= rollSlow;
+        }
+        if (Math.hypot(b.vx, b.vz) < BALL_STOP_SPEED) {
+          b.vx = 0;
+          b.vz = 0;
+        }
+      }
       b.spinY *= Math.pow(0.94, subDt * 60);
+      if (Math.abs(b.spinY) < 0.04) b.spinY = 0;
     } else {
-      const airDamp = Math.pow(0.994, subDt * 60);
+      const airDamp = computeAirDragFactor(b.vx, b.vz, subDt);
       b.vx *= airDamp;
       b.vz *= airDamp;
+      b.vy *= Math.exp(-AIR_VY_DRAG_RATE * subDt);
+      b.spinY *= Math.pow(0.992, subDt * 60);
     }
 
     resolveGoalPostCollisions(b, prevX, prevY, prevZ, handleMainPostHit);
 
     if (referee.phase === 'PLAY') {
+      if (callbacks.onSubStep && !b.inGKHandsId) {
+        callbacks.onSubStep();
+        if (b.inGKHandsId) break;
+      }
       checkGoalAndBounds(b, half, prevX, prevY, prevZ, callbacks);
       if (referee.phase !== 'PLAY') break;
     }
   }
 
-  b.spinX = b.vz / b.radius;
-  b.spinZ = -b.vx / b.radius;
+  const finalSpd = Math.hypot(b.vx, b.vy, b.vz);
+  if (finalSpd < 1e-4) {
+    b.spinX = 0;
+    b.spinY = 0;
+    b.spinZ = 0;
+  } else if (b.y <= b.radius + 0.02) {
+    b.spinX = b.vz / b.radius;
+    b.spinZ = -b.vx / b.radius;
+  } else {
+    const airSpinDamp = Math.pow(0.985, dt * 60);
+    b.spinX *= airSpinDamp;
+    b.spinZ *= airSpinDamp;
+    if (Math.hypot(b.spinX, b.spinZ) < 0.8) {
+      b.spinX += (b.vz / b.radius) * 0.25 * 0.15;
+      b.spinZ += (-b.vx / b.radius) * 0.25 * 0.15;
+    }
+  }
 }

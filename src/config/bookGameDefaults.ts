@@ -1188,8 +1188,8 @@ export const BOOKGAME_DOCUMENTATION: BookGameSectionDoc[] = [
       },
       {
         code: 'TRAP-03',
-        title: 'Đỡ bóng xuống chân, Đánh đầu ghi bàn & Sút 1 Chạm',
-        detail: 'Bóng tầm thấp-trung được hãm gọn xuống chân. Khi nhận đường căng ngang dọn cỗ (sệt hoặc bổng tầm thấp-trung) ở cột hai hay có bóng cao gần gôn, AI sút luôn 1 chạm hoặc bật nhảy đánh đầu găm lưới ngay.',
+        title: 'Đỡ Bóng Cao 3 Hướng, Đánh Đầu Chuyền/Ghi Bàn & Vô-lê 1 Chạm',
+        detail: 'Khi nhận bóng bổng/cao (cả 2 đội), AI quét 3 hành lang phía trước (thẳng, ngoặt xéo vào trong lấy góc sút, kéo ra biên) và tách biệt đối thủ đuổi sau lưng với người chặn trước mặt. Nếu bị bám sau lưng và phía trước thoáng thì hãm gọn xuống chân kéo ra biên hoặc ngoặt xéo vào trong sút; chỉ đánh đầu về khi bị kèm quá sát trước mặt (< 1.65m). Bóng nảy tầm chân (0.42–1.15m) tự động nhận diện sút vô-lê. Đánh đầu tách 2 cơ chế: đánh đầu ghi bàn gần khung thành (ưu tiên dứt điểm ngay trong vòng cấm khi nhận phạt góc/đá biên) và đánh đầu chuyền (nếu bị chắn sẽ đánh bổng cao và xa về đồng đội an toàn).',
       },
       {
         code: 'PASS-04',
@@ -1208,8 +1208,8 @@ export const BOOKGAME_DOCUMENTATION: BookGameSectionDoc[] = [
       },
       {
         code: 'CB-07',
-        title: 'CB & MF Kèm FW · Đọc Chân Thuận · 1-2 Chạy Chỗ & Né Đồng Đội',
-        detail: 'CB/MF đọc hướng xoay thân và chân thuận đối phương để ép góc sút, không tranh bóng đồng đội hoặc GK trong vòng cấm. Cả đội giữ khối 3 tuyến CB–MF–FW co giãn đồng bộ ngang/dọc, kèm nhịp bật tường một-hai an toàn (CB luôn khóa sân nhà).',
+        title: 'CB Khóa 1/4 Sân · Kèm Sát Hướng Nhà & MF Kèm FW Còn Lại',
+        detail: 'CB giữ cứng cự ly trong 1/4 sân nhà (<= 9m tính từ vạch gôn nhà) cả khi công lẫn thủ, không dâng cao bỏ vị trí. CB kèm sát tiền đạo đối thủ theo hướng che khung thành nhà (khóa trục ngang trong phạm vi vòng cấm, không bị kéo dạt ra biên), đọc chân thuận và áp sát/ám sát nhanh người giữ bóng. MF khóa chặt FW còn lại khi phòng thủ (nhưng vẫn dâng hỗ trợ tam giác tấn công trong giới hạn kịp lui về).',
       },
       {
         code: 'STA-08',
@@ -1221,27 +1221,32 @@ export const BOOKGAME_DOCUMENTATION: BookGameSectionDoc[] = [
   {
     id: 'gk',
     title: '2. Hành Vi Thủ Môn (2 AI GK)',
-    subtitle: 'Đứng cao vạch vôi, cách cột 1 sải tay, bắt điểm dễ trên quỹ đạo & bay người 5 góc độ L/R tự nhiên',
+    subtitle: 'Phản xạ người thật, không nhảy sút sệt, 3 vùng ôm/đẩy bóng, kiểm tra chạm sub-step & ám sát khép góc 1v1',
     rules: [
       {
         code: 'GK-01',
-        title: 'Đứng Cao Vạch Vôi · Chỉ Bay Khi Xa/Xoáy · Bay 5 Góc Độ L/R Rơi Chậm',
-        detail: 'GK đứng cao rời vạch vôi (tối đa dâng thu hẹp góc khi đối thủ cầm bóng), giữ trục thẳng chia đôi khung thành với bóng ở cự ly xa và chủ động đón bắt sớm điểm dễ trên quỹ đạo. Khi bóng quá xa tầm chân mới bay người với nhịp độ vừa phải, rơi chậm tự nhiên qua 5 góc độ Trái/Phải (Dưới, Xéo dưới, Ngang, Xéo trên, Cao góc A) và bật nhảy thẳng trên đầu.',
+        title: 'Đọc Sút Xoáy · Độ Trễ Phản Xạ Người Thật · Bay 5 Góc Độ',
+        detail: 'GK đứng rời vạch vôi hợp lý (~1.4–2.05m khi bóng xa, tránh bị lốp rẻ tiền), đọc quỹ đạo xoáy (Magnus) sớm/giữa quỹ đạo và kiểm tra va chạm theo từng sub-step vật lý để không bị bóng sút cực mạnh xuyên tay. Mỗi cú sút mới khởi tạo một lần độ trễ phản xạ tự nhiên (0.03–0.07s, tăng khi bóng nhanh/xoáy/bị che mắt/lệch trụ) và sai số đọc góc nhỏ giảm dần theo thời gian; bay người 5 góc độ Trái/Phải giữ nhịp lướt rơi chậm 1.14s.',
       },
       {
         code: 'GK-02',
-        title: 'Bắt Bóng Theo Vùng · Ôm Bóng Chuyền Về Trong Vạch · Ngoài Vạch Dùng Chân',
-        detail: 'Trong vùng ngực bắt ôm gọn; lệch trái/phải đẩy ra biên; tầm đầu hoặc góc A đẩy qua xà. Trong vòng cấm GK được bắt mọi đường chuyền về kể cả của đồng đội; ngoài vòng cấm bắt buộc xử lý bằng chân. Khi GK đang ôm bóng không cầu thủ nào được phép tranh cướp hay sút.',
+        title: 'Không Nhảy Sút Sệt · 3 Vùng Ôm/Đẩy Bóng Theo Quán Tính & Ói Bóng',
+        detail: 'GK chỉ bật nhảy thẳng (gkJumpParry) khi bóng thực sự đang trên không và vượt tầm tay đứng (không nhảy hụt trên sút sệt hay bóng nảy thấp). Bắt bóng chia 3 vùng: (1) Vùng ngực trung tâm ôm gọn cả sút nhẹ, TB và sút mạnh đi thẳng vào ngực khi trụ vững/không bị che; (2) Vùng tầm tay thoải mái ôm bóng nhẹ–TB; (3) Vùng với hết tầm hoặc bóng quá mạnh/sát góc buộc phải đẩy/đấm dứt khoát ra biên xa đối thủ nhất hoặc về đồng đội an toàn (có pha trộn quán tính & góc bóng bay tới theo vật lý thực tế). Các pha sút rất mạnh/xoáy/bị che/đang lùi có tỷ lệ nhỏ bắt không dính (ói bóng), ngoài vòng cấm bắt buộc chơi chân.',
       },
       {
         code: 'GK-03',
-        title: 'Khép Góc Cách Cột 1 Sải Tay · Lệnh Kèm Chéo Cánh CB/MF · 1v1/2v1',
-        detail: 'Ở góc biên hẹp, GK giữ cự ly cách cột gần ~1 sải tay để không mở toang góc xa, đồng thời dâng nhẹ thu hẹp khung thành. Chủ động dâng đón bóng chuyền về; gặp 2 đối thủ thì giữ cự ly cản phá, gặp 1 đối thủ thì lăn xả ôm bóng nếu trong tầm hoặc áp sát chặn lối sút; khi chia cánh cử CB kèm mũi nhọn cánh trống và MF bám người cầm bóng.',
+        title: 'Ám Sát Khép Góc 1v1 · Phanh Giữ Trụ · Đón Chuyền Về Chậm',
+        detail: 'Trong tình huống 1v1 thoáng trong vòng cấm, GK dâng áp sát đúng đường phân giác góc sút giữ cự ly ~2.05m, lao ập ôm ngay nếu tiền đạo đẩy bóng dài, chủ động phanh giữ trụ thấp khi đối thủ vung chân sút và giang tay (gkSpread1v1) ở cự ly cận. Khi đã có hậu vệ kèm chắn, GK giữ cự ly gọn (1.45–2.25m) để tránh bị hở góc xa; ở biên hẹp luôn chừa ~1 sải tay cách cột gần. Khi đồng đội chuyền về chậm gần vòng cấm, GK bứt tốc (đối xứng 2 đội) tới điểm đón an toàn ôm gọn thay vì đứng chờ.',
       },
       {
         code: 'GK-04',
         title: 'Quan Sát Nhận Diện Trước Khi Chuyền · Ném Nửa Sân · Phát Chân Vượt Tuyến',
         detail: 'Khi ôm bóng an toàn GK dừng quan sát nhận diện khoảng trống trước khi phát động thay vì chuyền vội. Ném tay tối đa nửa sân (sệt vào chân hoặc bổng qua đầu đồng đội bị che); phát chân (gkPunt) khi dâng ngoài vòng cấm hoặc vượt tuyến cho tiền đạo.',
+      },
+      {
+        code: 'GK-05',
+        title: 'Phạt Góc Chủ Động (Cột 2) · Góc Căng Cột Hai & Cứu Vạch Vôi',
+        detail: 'Khi chống phạt góc (cả 2 đội), GK đứng cao vừa phải ngang tiền đạo đối phương: bóng tạt tầm cao vừa đủ tầm tay thì bật nhảy bắt gọn, bóng tạt thấp thì chạy ra đón bắt bằng chân/tay trên mặt cỏ thay vì nhảy hụt; bóng quá cao về cột hai thì quay về bay hết tầm cứu may rủi. Các cú sút cực căng sát góc chữ A hoặc cột hai khi GK phải với hết đầu ngón tay vẫn có cửa sượt tay thành bàn. Với bóng lỏng sát vạch vôi, GK không đứng nhìn mà bật dậy lao ôm hoặc phá mạnh ra biên.',
       },
     ],
   },
@@ -1252,8 +1257,8 @@ export const BOOKGAME_DOCUMENTATION: BookGameSectionDoc[] = [
     rules: [
       {
         code: 'REF-01',
-        title: 'Ném/Đá Biên Quan Sát 0–3s, Phạt Góc 2 Bài & Phát Bóng Lên',
-        detail: 'Biên dọc: giữ bóng trên vạch biên quan sát 0–3s tìm người thoáng; quá 3s góc biên ưu tiên người có tỷ lệ ghi bàn cao nhất, dọc biên chọn người an toàn nhất kể cả GK. Phạt Góc tự động tách vị trí đánh đầu / cột hai / tuyến hai để chọn tạt bổng đạn đạo hoặc trả sệt tuyến hai.',
+        title: 'Đá Biên & Phạt Góc Chiến Thuật Đủ Công–Thủ (2 Đội)',
+        detail: 'Đá biên đối xứng 2 đội: ở 1/3 cuối sân đối thủ, đội công đưa 2 người vào vòng cấm khóa tầm xoay xở của GK (di chuyển nhẹ tách người trong cửa sổ quan sát 0–3s, có thể đánh đầu/sút 1 chạm ngay), CB giữ 1/4 sân nhà; đội thủ đưa GK nhô cao nhẹ bắt bóng bổng, CB lùi vào vòng cấm kèm mục tiêu chính, MF kèm người còn lại và 2 FW kèm 2 cầu thủ còn lại (giữ đúng Fair-Play Radius). Phạt góc đối xứng: đội công bố trí mũi nhọn trong vòng cấm/cột hai, MF tuyến hai, CB 1/4 sân nhà; đội thủ GK đứng cao ngang tiền đạo, CB chắn trước mặt nhìn góc phạt, MF kèm cột hai/tuyến hai và 2 FW chờ phản công. Trọng tài chờ toàn bộ cầu thủ vào vị trí mới thổi còi cho đá.',
       },
       {
         code: 'REF-02',
@@ -1267,8 +1272,8 @@ export const BOOKGAME_DOCUMENTATION: BookGameSectionDoc[] = [
       },
       {
         code: 'REF-04',
-        title: 'Luật Vạch Vôi Chuẩn, Cột Dọc / Xà Ngang / Cột A & Lưới Vật Lý',
-        detail: 'Bóng chỉ tính bàn thắng khi toàn bộ quả bóng đi từ phía sân qua hẳn vạch vôi nằm giữa hai cột dọc, dưới xà ngang và lọt vào trong lưới; bóng đi ra ngoài biên ngang hoặc vọt xà luôn bắt lỗi phạt góc/phát bóng lên. Toàn bộ cột dọc, xà ngang, cột chống A-frame và 4 mặt lưới đều có va chạm vật lý 2 chiều (chặn không cho bóng xuyên lưới từ ngoài và giữ bóng nảy mềm làm rung lưới bên trong).',
+        title: 'Vật Lý Cột Dọc / Xà Ngang, Bóng Đứng Yên & Lưới Hãm Mềm',
+        detail: 'Bóng đứng yên hoàn toàn (cả vận tốc lẫn độ xoay) khi giao bóng, phạt góc và đá biên trước khi tác động. Va chạm cột dọc, xà ngang (chia 6 bước phụ với cú sút cực mạnh > 21 m/s) tính phản xạ theo tốc độ, ma sát tiếp tuyến và độ xoay; trận đấu vẫn tiếp tục khi bóng dội xà/cột bật vào sân và chỉ tính bàn/phạt biên khi toàn bộ quả bóng vượt hẳn vạch vôi. Bóng có lực cản không khí theo bình phương vận tốc (sút mạnh lao vút rồi chậm dần), ma sát cỏ, bóng đổ mờ dần theo độ cao, và lưới hãm mềm đến khi dừng hẳn.',
       },
     ],
   },

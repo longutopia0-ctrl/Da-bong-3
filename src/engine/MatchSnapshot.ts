@@ -186,6 +186,7 @@ export function buildLiveMatchSnapshot(state: {
       ...p,
       hasGKCommand: p.hasGKCommand ? { ...p.hasGKCommand } : null,
       offballRun: p.offballRun ? { ...p.offballRun } : null,
+      ...(p.gkShotRead ? { gkShotRead: { ...p.gkShotRead } } : {}),
     })),
     referee: {
       ...state.referee,
@@ -366,6 +367,25 @@ export function validateAndRestoreSnapshot(
       ...(typeof sp.gkDiveTargetY === 'number' && Number.isFinite(sp.gkDiveTargetY)
         ? { gkDiveTargetY: sp.gkDiveTargetY }
         : {}),
+      ...(sp.gkShotRead &&
+      typeof sp.gkShotRead === 'object' &&
+      Number.isFinite(sp.gkShotRead.lastVx) &&
+      Number.isFinite(sp.gkShotRead.lastVz) &&
+      Number.isFinite(sp.gkShotRead.delayLeft) &&
+      Number.isFinite(sp.gkShotRead.errZ) &&
+      Number.isFinite(sp.gkShotRead.errY)
+        ? {
+            gkShotRead: {
+              shooterId: typeof sp.gkShotRead.shooterId === 'string' ? sp.gkShotRead.shooterId : null,
+              lastVx: sp.gkShotRead.lastVx,
+              lastVz: sp.gkShotRead.lastVz,
+              delayLeft: Math.min(1, Math.max(0, sp.gkShotRead.delayLeft)),
+              errZ: Math.min(1.5, Math.max(-1.5, sp.gkShotRead.errZ)),
+              errY: Math.min(1.0, Math.max(-1.0, sp.gkShotRead.errY)),
+              wrongFooted: Boolean(sp.gkShotRead.wrongFooted),
+            },
+          }
+        : {}),
       lastActionLabel: typeof sp.lastActionLabel === 'string' ? sp.lastActionLabel : 'Sẵn sàng',
     });
   }
@@ -418,6 +438,18 @@ export function validateAndRestoreSnapshot(
       isFootPass: Boolean(sb.isFootPass),
       inGKHandsId: typeof sb.inGKHandsId === 'string' ? sb.inGKHandsId : null,
       gkHoldTimer: Math.max(0, Number.isFinite(sb.gkHoldTimer) ? sb.gkHoldTimer : 0),
+      ...(typeof sb.cornerCrossTimer === 'number' && Number.isFinite(sb.cornerCrossTimer)
+        ? { cornerCrossTimer: Math.max(0, sb.cornerCrossTimer) }
+        : {}),
+      ...(typeof sb.cornerOriginZ === 'number' && Number.isFinite(sb.cornerOriginZ)
+        ? { cornerOriginZ: clamp(sb.cornerOriginZ, -HALF_W - 2.5, HALF_W + 2.5) }
+        : {}),
+      ...(sb.cornerAttackTeam !== undefined
+        ? {
+            cornerAttackTeam:
+              sb.cornerAttackTeam === 'home' || sb.cornerAttackTeam === 'away' ? sb.cornerAttackTeam : null,
+          }
+        : {}),
     },
     referee: {
       x: clamp(sr.x, -HALF_L - 2, HALF_L + 2),

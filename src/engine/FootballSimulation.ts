@@ -22,7 +22,7 @@ import {
   TeamTacticalSummary,
   TeamTacticalTelemetry,
 } from '../types/game';
-import { BOX_DEPTH, GOAL_WIDTH, HALF_L, HALF_W } from '../config/pitchDimensions';
+import { BOX_DEPTH, BOX_WIDTH, GOAL_WIDTH, HALF_L, HALF_W } from '../config/pitchDimensions';
 import {
   PASS_STYLE_LABELS,
   SHOT_STYLE_LABELS,
@@ -424,9 +424,14 @@ export function evaluateCornerPlan(
   const oppBoxDefenders = enemies.filter((p) => dist2D(p.x, p.z, oppGoalX, 0) < BOX_DEPTH + 1.4).length;
 
   const attackers = players.filter((p) => p.team === taker.team && p.id !== taker.id && p.role !== 'GK' && !p.isEjected);
-  const boxAttackers = attackers.filter((p) => dist2D(p.x, p.z, oppGoalX, 0) < BOX_DEPTH + 1.65);
-  const edgeAttackers = attackers
-    .filter((p) => dist2D(p.x, p.z, oppGoalX, 0) >= BOX_DEPTH + 0.35)
+  const nonCbAttackers = attackers.filter((p) => p.role !== 'CB');
+  const atkPool = nonCbAttackers.length > 0 ? nonCbAttackers : attackers;
+  const boxAttackers = atkPool.filter((p) => dist2D(p.x, p.z, oppGoalX, 0) < BOX_DEPTH + 1.65);
+  const edgeAttackers = atkPool
+    .filter((p) => {
+      const dGoal = dist2D(p.x, p.z, oppGoalX, 0);
+      return dGoal >= BOX_DEPTH + 0.35 && dGoal <= 16.0;
+    })
     .sort((a, b) => {
       const scoreA =
         evaluatePassLane(taker.x, taker.z, a.x, a.z, enemies) * 1.4 +
@@ -437,7 +442,7 @@ export function evaluateCornerPlan(
       return scoreB - scoreA;
     });
 
-  const boxPool = boxAttackers.length > 0 ? boxAttackers : attackers;
+  const boxPool = boxAttackers.length > 0 ? boxAttackers : atkPool;
   const scoredBox = [...boxPool].sort((a, b) => {
     const probA = evaluateShotChance(a, players, half, config.gkAI.handReachMeters).goalProb;
     const probB = evaluateShotChance(b, players, half, config.gkAI.handReachMeters).goalProb;
@@ -745,6 +750,7 @@ export class FootballSimulation {
       pl.stamina = 100;
       pl.actionDuration = 0;
       delete pl.gkDiveTargetY;
+      delete pl.gkShotRead;
     });
     this.aiFocusSummary = 'Đang khởi động trận đấu 5v5';
     this.resetPositionsForKickoff(this.kickoffTeam);
@@ -1028,6 +1034,7 @@ export class FootballSimulation {
       });
     }
 
+    let subStepGKHooks: ReturnType<FootballSimulation['createGKHooks']> | null = null;
     stepBallPhysics(
       this.ball,
       this.players,
@@ -1043,6 +1050,21 @@ export class FootballSimulation {
         },
         onGoal: (scoringTeam) => this.triggerGoal(scoringTeam),
         onSetPiece: (phase, team, x, z, label) => this.startSetPiece(phase, team, x, z, label),
+        onSubStep: () => {
+          for (const pl of this.players) {
+            if (
+              pl.role === 'GK' &&
+              !pl.isEjected &&
+              pl.stumbleTimer <= 0 &&
+              pl.cooldown <= 0 &&
+              Math.abs(pl.x - this.ball.x) < 2.2
+            ) {
+              if (!subStepGKHooks) subStepGKHooks = this.createGKHooks();
+              tryGKSaveOrParry(pl, this.ball, this.half, this.config.gkAI, subStepGKHooks, this.rng.fn, this.players);
+              if (this.ball.inGKHandsId) break;
+            }
+          }
+        },
       }
     );
     this.updateReferee(safeDt);
@@ -1116,6 +1138,8 @@ export class FootballSimulation {
     this.outfieldRuntime.sprintRampById = {};
     this.outfieldRuntime.fastDribbleUntilById = {};
     this.outfieldRuntime.prevDesiredDirById = {};
+    this.outfieldRuntime.tackleCooldownUntilById = {};
+    this.outfieldRuntime.lastScanSightById = {};
   }
 
   private resetPositionsForKickoff(team: TeamId) {
@@ -1123,6 +1147,9 @@ export class FootballSimulation {
     this.setPieceWhistleBlown = false;
     this.setPieceWaitCap = 2.0;
     resetPlayersForKickoff(this.players, this.referee, team, this.half);
+    this.players.forEach((p) => {
+      delete p.gkShotRead;
+    });
   }
 
   private triggerGoal(scoringTeam: TeamId) {
@@ -1159,6 +1186,7 @@ export class FootballSimulation {
     this.players.forEach((p) => {
       p.actionTimer = 0;
       p.stumbleTimer = 0;
+      delete p.gkShotRead;
     });
     this.sound.playWhistle(true);
     this.sound.playGoalCheer();
@@ -1181,7 +1209,7 @@ export class FootballSimulation {
     this.referee.phase = phase;
     this.referee.phaseTimer =
       phase === 'PENALTY' || phase === 'FREE_KICK' ? 1.15 : phase === 'THROW_IN' ? 0.65 : 0.85;
-    this.setPieceWaitCap = phase === 'THROW_IN' ? 5.2 : phase === 'CORNER' ? 7.8 : 4.2;
+    this.setPieceWaitCap = phase === 'THROW_IN' ? 6.4 : phase === 'CORNER' ? 8.5 : 4.2;
     this.setPieceReadyToRestart = false;
     this.setPieceWhistleBlown = false;
     this.throwInObsElapsed = 0;
@@ -1195,6 +1223,8 @@ export class FootballSimulation {
     this.ball.passTargetId = null;
     this.ball.passProtectTimer = 0;
     this.ball.isDecisiveAssist = false;
+    this.ball.cornerCrossTimer = 0;
+    this.ball.cornerAttackTeam = null;
     this.resetTransientRuntimeState();
     this.sound.playWhistle(phase === 'PENALTY' || phase === 'FREE_KICK');
 
@@ -1204,6 +1234,7 @@ export class FootballSimulation {
       p.hasGKCommand = null;
       p.vx = 0;
       p.vz = 0;
+      delete p.gkShotRead;
     });
 
     const { takerId, wallPlayerIds } = pickSetPieceTakerAndWall(
@@ -1452,6 +1483,11 @@ export class FootballSimulation {
         cornerPlan.receiver ?? undefined,
         cornerPlan.isDecisiveAssist
       );
+      if (cornerPlan.pattern === 'LOFT_HEADER_BOX') {
+        this.ball.cornerCrossTimer = 2.6;
+        this.ball.cornerOriginZ = ref.setPiecePos.z;
+        this.ball.cornerAttackTeam = team;
+      }
       ref.lastCall = cornerPlan.label;
       ref.lastCallType = 'setpiece';
     } else if (ref.phase === 'GOAL_KICK' && taker.role === 'GK') {
@@ -1510,6 +1546,9 @@ export class FootballSimulation {
           ? precomputedThrowInPlan
           : evaluateThrowInPlan(taker, this.players, this.half, this.config, this.ball.y, true);
       if (plan.receiver) {
+        const oppGoalX = dir * HALF_L;
+        const intoOppBox =
+          (oppGoalX - plan.aimX) * dir <= BOX_DEPTH + 1.8 && Math.abs(plan.aimZ) <= BOX_WIDTH * 0.56;
         this.kickBall(
           taker,
           plan.aimX,
@@ -1519,9 +1558,14 @@ export class FootballSimulation {
           'pass',
           0,
           plan.receiver,
-          false,
+          intoOppBox,
           plan.passStyle
         );
+        if (intoOppBox && plan.isLoft) {
+          this.ball.cornerCrossTimer = 2.4;
+          this.ball.cornerOriginZ = ref.setPiecePos.z;
+          this.ball.cornerAttackTeam = team;
+        }
         ref.lastCall = plan.reason;
       } else {
         const safeCenterZ = clamp(-Math.sign(taker.z || 1) * 3.2, -HALF_W + 2.5, HALF_W - 2.5);
@@ -1711,7 +1755,8 @@ export class FootballSimulation {
         this.referee,
         this.half,
         this.config,
-        dt
+        dt,
+        this.setPieceWhistleBlown ? this.throwInObsElapsed : 0
       );
       return;
     }
@@ -1872,6 +1917,14 @@ export class FootballSimulation {
     }
     if (byPlayer.team !== this.ball.lastTouchTeam) {
       this.ball.isDecisiveAssist = false;
+    }
+    if (
+      this.ball.cornerCrossTimer &&
+      this.ball.cornerCrossTimer > 0 &&
+      (byPlayer.id !== this.referee.takerId || this.ball.cornerCrossTimer < 2.45)
+    ) {
+      this.ball.cornerCrossTimer = 0;
+      this.ball.cornerAttackTeam = null;
     }
 
     this.teamNotes.home.onBallTouchedByPlayer(
@@ -2174,7 +2227,8 @@ export class FootballSimulation {
       22,
       96
     );
-    const shotStyleLabel = SHOT_STYLE_LABELS[shotStyle];
+    const shotStyleLabel =
+      shotStyle === 'VOLLEY_HEADER' && !extra?.headerType ? 'Sút vô-lê' : SHOT_STYLE_LABELS[shotStyle];
 
     if (!isPenalty) {
       const oppGK = this.players.find((e) => e.team !== p.team && e.role === 'GK');

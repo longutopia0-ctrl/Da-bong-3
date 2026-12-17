@@ -1,28 +1,24 @@
-# TASK PLAN — v0.26.0
+# TASK PLAN — Target: v0.28.0 → v0.29.0
 
-## Objective
-Fix replay freeze bug, reduce full match duration to 6 minutes (3m/half), upgrade MF recovery-bounded attack support & pass-lane screening against the unmarked opposing FW, and upgrade GK off-line stance, near-post safety margin (~1 arm span), early trajectory interception, slower dive speed/descent, and multi-angle Left/Right dive animations.
+## Scope
+- **IN:**
+  1. **Replay freeze fix (T1):** Clear `tackleCooldownUntilById` & `lastScanSightById` in `FootballSimulation.resetTransientRuntimeState()` (also fixes `restoreMatchSnapshot()`); decouple `handleBallPossessionDecision` in `OutfieldAI.ts` from `tackleCooldownReady` and `!shieldedByCarrierBack` so only standing/slide tackles are gated.
+  2. **All-player aerial / high-pass receiving & directional awareness (T2):** In `OutfieldAI.ts`, replace single-corridor `hasOpenForwardCorridor` with 3-lane scan (straight, diagonal cut-in, flank); separate **behind** pursuers from **front** tight blockers so trailing defenders no longer kill chest control or trigger backward headers; raise/wait-to-drop chest-control band on high open balls; route first-touch/chest push toward open diagonal shooting angle or flank; restrict forced backward header fallback strictly to tight front pressure.
+  3. **Realistic ball physics & volley detection (T3):** In `BallPhysics.ts` (+ synced `GoalkeeperAI.stepBallPreview`, `OutfieldAI.simulateFinesseArc`), zero `spinX/Y/Z` on dead-ball & GK hands, add subtle quadratic air drag (`AIR_QUAD_DRAG`) + vertical air drag + spin decay, lower turf bounce cutoff (`0.65`) + slow rolling resistance + dead-stop velocity snap (`0.075`), bump `subSteps` to `6` for `> 21 m/s` shots, add tangential friction & spin transfer on goal post/crossbar collisions (play continues unless crossing out of bounds), strengthen net damping/settlement; fade `ballShadow` opacity smoothly with height & apply `spinY` yaw rotation in `App.tsx`; blend incoming ball momentum into GK parry in `GoalkeeperAI.ts`; ensure foot-height airborne bouncing balls (`0.30–1.15m`) trigger volley shooting (`VOLLEY_HEADER`) cleanly with clear volley label/power instead of being dropped blindly.
+  4. **Symmetric `THROW_IN` formation & box behavior (T4):** In `RefereeSystem.ts` + `FootballSimulation.ts`, add symmetric defending `THROW_IN` setup (final third `>= HALF_L - 8.5` per default `[A]`: GK steps up slightly, CB drops into box to mark primary attacker, MF marks 2nd box/edge attacker, 2 FWs mark remaining 2 attackers; midfield/own half: spread man-marking); attacking team posts **2** players inside box in final-third throw-ins (plus live subtle peel-off movement during observation window via optional `throwInObsElapsed` param); mark attacking-box throw-ins as `isDecisiveAssist = true` (and set `cornerCrossTimer` on high lofted box throws so GK can jump-claim); tune `THROW_IN` wait cap to `6.4s` (`6.8 m/s` setup speed + symmetric shortest-max-sprint FW pairing) so referee waits for full positioning before whistle.
+  5. **CB `1/4` pitch cap & tight goal-side marking + MF 2nd-FW lock (T5):** In `TacticalEvaluation.ts` + `OutfieldAI.ts`, lock CB strictly to own `1/4` pitch (`<= 9.0m` from own goal, `minFromOppGoal = 27.0m`, default `[A]`) across all phases (attack, defense, loose-ball chase, pressing); tighten CB marking cushion (`0.62–0.88m`), clamp Z strictly goal-side (`±BOX_WIDTH * 0.49`, never pulled to touchline even when carrier faces goal), bias GK-sightline shift inward/away from wing, and boost CB stalking/closing speed; tighten MF defense on remaining FW while preserving recovery-bounded attack support.
+  6. **Tests, BookGame & project memory (T6):** Add Vitest coverage for T1–T5, update `bookGameDefaults.ts` (`TRAP-03`, `CB-07`, `GK-02/05`, `REF-01`, `REF-04`), verify `vitest`, `compile_applet`, `lint_applet`, and bump `PROJECT_BIBLE.md` to `v0.29.0`.
+- **OUT OF SCOPE (DO NOT TOUCH):** New `ShotStyle` enum values (keep canonical `VOLLEY_HEADER`), `CURRENT_SAVE_VERSION = 4`, HUD layout (`MatchHUD.tsx`, `BookGameModal.tsx`), audio (`SoundEngine.ts`), core pitch gravity (`22.0`).
 
 ## Tasks
-- [x] **T1 — Fix `Chơi lại` (Replay) Freeze Bug (`src/App.tsx`, `src/engine/FootballSimulation.ts`)**
-  - Clear `isPaused` and `pausedRef.current` in `handleResetMatch()` so clicking `Chơi lại` from Pause or Fulltime never leaves the match frozen at kickoff.
-  - Reset `pl.stamina = 100`, `pl.actionDuration = 0`, `delete pl.gkDiveTargetY`, and `this.ballPhysicsState.postClangCooldown = 0` inside `FootballSimulation.resetMatch()`.
-- [x] **T2 — Match Duration Reduction 10m -> 6m (`src/config/bookGameDefaults.ts`, `src/components/BookGameModal.tsx`)**
-  - Change `DEFAULT_BOOKGAME_CONFIG.referee.matchDurationSec` from `600` to `360` (2 halves × 180s = 3 phút/hiệp).
-  - Bump `CURRENT_SAVE_VERSION` (`3 -> 4`) and migrate `prevVersion < 4 && obj.referee?.matchDurationSec === 600` to `360` in `migrateSave()`.
-  - Update slider hint in `BookGameModal.tsx` and documentation strings in `BOOKGAME_DOCUMENTATION`.
-- [x] **T3 — MF Tactical Marking, Recovery-Bounded Support & Pass-Lane Blocking (`src/engine/TacticalEvaluation.ts`, `src/engine/OutfieldAI.ts`)**
-  - Identify opposing 2 FWs cleanly (`cbMark` vs `remainingFW`) in both `computeTeamBlockContext` / `findOpenAttackingPocket` and `getDefensiveMarkingTarget`.
-  - On team possession: allow MF to push forward to support attacks dynamically **bounded by MF sprint recovery budget relative to `remainingFW`** (considering `remainingFW.x`, opponent carrier danger, and ball progression) so MF can always recover before `remainingFW` gets an open counter/assist lane.
-  - Screen the **ball -> `remainingFW` passing lane** during both attack-support containment and defensive marking (`pointToSegmentDist` / line-of-pass intercept bias inside toward goal).
-  - Replace hardcoded `9.5 / 9.8` MF push clamps in `OutfieldAI.ts` with the dynamic recovery-aware MF ceiling.
-- [x] **T4 — GK Stance Depth, Wide-Angle Margin, Trajectory Interception & Multi-Angle Slow Dives (`src/types/game.ts`, `src/engine/BallPhysics.ts`, `src/engine/GoalkeeperAI.ts`, `src/engine/OutfieldAI.ts`, `src/engine/PlayerModel.ts`)**
-  - Add 6 `PlayerAnimState` variants: `gkDiveLeftDiagLow`, `gkDiveRightDiagLow`, `gkDiveLeftMid`, `gkDiveRightMid`, `gkDiveLeftDiagHigh`, `gkDiveRightDiagHigh` (alongside `gkDiveLeftLow/High`, `gkDiveRightLow/High`, `gkJumpParry`).
-  - Raise base GK off-line stance (`holdDepth`) so GK stands higher off the goal line along the straight bisector when opponents are far, and subtly steps out as opponent approaches to shrink shooting angles.
-  - On wide wing angles, enforce `~1 sải tay` (`~0.75m`) buffer inside the near post (`maxNearPostZ = GOAL_WIDTH * 0.5 - clamp(handReachMeters * 0.90, 0.72, 0.85)`) instead of pinning flush to the post.
-  - Add multi-sample shot trajectory preview to catch/intercept an earlier mid-flight reachable point along the curve instead of waiting solely for the terminal goal line.
-  - Slow down dive horizontal speed & soften airborne gravity/fall descent (`BallPhysics.applyPlayerGravity` + `GoalkeeperAI` dive speeds/duration + `PlayerModel.ts` smoother keyframes across all 5 L/R elevation angles + overhead `gkJumpParry`).
-- [x] **T5 — Tests, Docs & Full Verification (`tests/*`, `PROJECT_BIBLE.md`)**
-  - Update affected assertions in `tests/goalkeeper.test.ts` & `tests/rules_save_loop.test.ts` and add dedicated `v0.26.0` tests across `tests/rules_save_loop.test.ts`, `tests/goalkeeper.test.ts`, and `tests/ai_and_learning.test.ts`.
-  - Run `npx vitest run`, `npx tsc --noEmit`, `compile_applet`, and `lint_applet`.
-  - Update `PROJECT_BIBLE.md` to `v0.26.0` after verification passes.
+- [x] **T1:** `FootballSimulation.ts`, `OutfieldAI.ts` — Fix replay freeze (`resetTransientRuntimeState` + decouple `handleBallPossessionDecision`).
+- [x] **T2:** `OutfieldAI.ts` — Directional 3-lane aerial awareness, front-vs-behind pressure split, open drop-to-feet control, eliminate dumb backward headers.
+- [x] **T3:** `BallPhysics.ts`, `App.tsx`, `GoalkeeperAI.ts`, `OutfieldAI.ts`, `TacticalEvaluation.ts`, `FootballSimulation.ts` — Quadratic/vertical air drag, post/crossbar tangential friction, net settlement, dead-stop snap, spin zeroing, shadow fade, GK parry momentum blend, and volley detection/label.
+- [x] **T4:** `RefereeSystem.ts`, `FootballSimulation.ts` — Symmetric `THROW_IN` attacking (2-in-box + subtle runs) & defending (CB/MF/FW man-mark + GK step-up), `isDecisiveAssist` + loft `cornerCrossTimer`, tuned whistle wait cap (`6.4s`).
+- [x] **T5:** `TacticalEvaluation.ts`, `OutfieldAI.ts` — CB strict `1/4` pitch (`<= 9.0m`) cap, tight goal-side marking & fast stalking, MF tightened 2nd-FW lock.
+- [x] **T6:** `tests/*.test.ts`, `bookGameDefaults.ts`, `TASK_PLAN.md`, `PROJECT_BIBLE.md` — Regression/feature tests, docs sync, `vitest` + `compile_applet` + `lint_applet`, bump to `v0.29.0`.
+
+## End-of-Phase Gate
+- **Status:** `PASS` (`v0.29.0`)
+- **Checks:** `npx vitest run` (`145/145` passed across 4 files), `compile_applet` (PASS), `lint_applet` / `tsc --noEmit` (PASS).
+

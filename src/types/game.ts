@@ -254,6 +254,15 @@ export interface PlayerEntity {
   markingTargetId: string | null; // opponent id currently marked when defending
   visionFovRad: number;    // hidden realistic FOV cone width (radians)
   gkDiveTargetY?: number;  // predicted ball height timed by GK during active dive
+  gkShotRead?: {
+    shooterId: string | null;
+    lastVx: number;
+    lastVz: number;
+    delayLeft: number;
+    errZ: number;
+    errY: number;
+    wrongFooted: boolean;
+  };
   hasGKCommand?: {
     targetX: number;
     targetZ: number;
@@ -289,6 +298,9 @@ export interface BallEntity {
   isFootPass?: boolean;
   inGKHandsId: string | null;
   gkHoldTimer: number;
+  cornerCrossTimer?: number;
+  cornerOriginZ?: number;
+  cornerAttackTeam?: TeamId | null;
 }
 
 export interface RefereeState {
