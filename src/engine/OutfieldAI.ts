@@ -42,6 +42,7 @@ import {
   ShotHeightZone,
   ShotPostZone,
   computeCalibratedPassSpeed,
+  computeMFRecoveryCeiling,
   computeSquareCrossSpeed,
   evaluateBestDribbleVector,
   evaluateBestShotStyle,
@@ -225,6 +226,7 @@ export interface OutfieldHooks {
       shotCornerZone?: ShotPostZone;
       shotHeightTier?: ShotHeightZone;
       headerType?: HeaderMode;
+      scatterAlreadyApplied?: boolean;
     }
   ) => void;
   onBallTouched: (byPlayer: PlayerEntity) => void;
@@ -534,29 +536,32 @@ export function handleActiveActionTimer(
     p.targetYaw = Math.atan2(b.x - p.x, b.z - p.z);
     p.yaw = moveAngleToward(p.yaw, p.targetYaw, 8 * dt);
     const progress = p.actionDuration > 0 ? clamp(1 - p.actionTimer / p.actionDuration, 0, 1) : 1;
-    // Preserve lateral/backward airborne glide during initial flight, then turf slide & recovery
+    // Preserve lateral airborne glide across slower arc (0..0.52), then damp softly into turf roll
     const diveDamp =
       p.animState === 'gkJumpParry'
-        ? progress < 0.58
-          ? Math.pow(0.55, dt)
+        ? progress < 0.60
+          ? Math.pow(0.58, dt)
           : Math.pow(0.08, dt)
-        : progress < 0.42
-          ? Math.pow(0.68, dt)
-          : Math.pow(0.05, dt);
+        : progress < 0.52
+          ? Math.pow(0.66, dt)
+          : Math.pow(0.06, dt);
     p.vx *= diveDamp;
     p.vz *= diveDamp;
     onGKSaveCheck(p);
     if (b.inGKHandsId === p.id) {
       p.vx = 0;
       p.vz = 0;
-    } else if (
-      p.actionTimer <= 0 &&
-      p.animState === 'gkJumpParry' &&
-      p.actionDuration >= 0.60 &&
-      (Math.hypot(p.vx, p.vz) > 0.75 || p.y > 0.08)
-    ) {
-      p.animState = 'gkFall';
-      p.stumbleTimer = 0.52;
+      delete p.gkDiveTargetY;
+    } else if (p.actionTimer <= 0) {
+      delete p.gkDiveTargetY;
+      if (
+        p.animState === 'gkJumpParry' &&
+        p.actionDuration >= 0.60 &&
+        (Math.hypot(p.vx, p.vz) > 0.75 || p.y > 0.08)
+      ) {
+        p.animState = 'gkFall';
+        p.stumbleTimer = 0.52;
+      }
     }
     return true;
   }
@@ -689,9 +694,17 @@ export function executeTacticalShot(
     const dragArg = clamp(1 - (gDist * AIR_DRAG_RATE) / Math.max(6, speed), 0.24, 0.99);
     const estT = clamp(-Math.log(dragArg) / AIR_DRAG_RATE, 0.10, 1.85);
     const reqVy = (targetYVal - startY + 0.5 * grav * estT * estT) / Math.max(0.15, estT);
+    const minVySim =
+      startY > 0.95 && targetYVal < startY - 0.25
+        ? -3.8
+        : targetYVal <= 0.44
+          ? targetYVal < startY
+            ? -2.2
+            : 0.05
+          : 0.5;
     let vx = Math.sin(launchYaw) * speed;
     let vz = Math.cos(launchYaw) * speed;
-    let vy = clamp(reqVy, startY > 0.95 && targetYVal < startY - 0.25 ? -3.8 : 0.5, 11.8);
+    let vy = clamp(reqVy, minVySim, 11.8);
     let px = startX;
     let py = startY;
     let pz = startZ;
@@ -767,7 +780,8 @@ export function executeTacticalShot(
       tier = 'MEDIUM';
       baseSpeed =
         config.physics.mediumShotSpeed * (0.95 + distNorm * 0.18 + (nearestEnemyDist < 2.3 ? 0.06 : 0));
-      curveSpin = Math.sign(shotEval.bestZ || -p.z || 1) * dir * 0.4;
+      curveSpin = 0;
+      curveDirection = 'NONE';
       break;
     case 'POWER_ROCKET':
       tier = 'HIGH';
@@ -821,9 +835,18 @@ export function executeTacticalShot(
             ? clamp(5.8 + distNorm * 2.2, 5.8, 8.2)
             : clamp(4.6 + distNorm * 1.8, 4.6, 6.6);
       const strideSpeedPre = Math.hypot(p.vx, p.vz);
-      const preCalibBase = baseSpeed * (strideSpeedPre > 3.8 ? 0.93 : 0.96);
+      const aimYawPreF = Math.atan2(oppGoalX - b.x, shotEval.bestZ - b.z);
+      const postureDeltaPreF = Math.abs(normalizeAngle(aimYawPreF - p.yaw));
+      const postureAlignedPreF = postureDeltaPreF <= 0.52;
+      const postureFactorPreF = postureAlignedPreF
+        ? 1.07 - postureDeltaPreF * 0.16
+        : config.physics.postureAlignmentWeight * clamp(0.90 - (postureDeltaPreF - 0.52) * 0.25, 0.52, 0.90);
+      const footPreF: PreferredFoot =
+        postureDeltaPreF < 0.5 ? p.preferredFoot : normalizeAngle(aimYawPreF - p.yaw) > 0 ? 'left' : 'right';
+      const footMultPreF = footPreF !== p.preferredFoot ? Math.min(0.86, config.physics.weakFootFactor) : 1.0;
+      const preCalibBase = baseSpeed * (strideSpeedPre > 3.8 || postureDeltaPreF > 0.45 ? 0.93 : 0.96);
       const staminaPreFactor = p.role === 'GK' || p.stamina >= 85 ? 1.0 : clamp(p.stamina / 85, 0, 1);
-      const estLaunchSpeed = preCalibBase * (0.84 + 0.16 * staminaPreFactor);
+      const estLaunchSpeed = preCalibBase * postureFactorPreF * footMultPreF * (0.84 + 0.16 * staminaPreFactor);
 
       const cornerCandidates = [
         clamp(shotEval.bestZ, -GOAL_WIDTH * 0.41, GOAL_WIDTH * 0.41),
@@ -968,13 +991,15 @@ export function executeTacticalShot(
           ? 0.24 * clamp(prePostureDelta, 0.5, 1.4)
           : 0.08;
   const finalTargetY =
-    tier === 'HIGH' || shotEval.heightZone === 'TOP_A' || prePostureDelta > 0.52
-      ? clamp(
-          targetY + (rng() - 0.44) * yVariance,
-          0.16,
-          GOAL_HEIGHT + (tier === 'HIGH' || shotEval.heightZone === 'TOP_A' || prePostureDelta > 0.7 ? 0.24 : -0.02)
-        )
-      : targetY;
+    chosenStyle === 'LOW_DRIVEN'
+      ? clamp(targetY + (rng() - 0.5) * 0.08, 0.16, 0.36)
+      : tier === 'HIGH' || shotEval.heightZone === 'TOP_A' || prePostureDelta > 0.52
+        ? clamp(
+            targetY + (rng() - 0.44) * yVariance,
+            0.16,
+            GOAL_HEIGHT + (tier === 'HIGH' || shotEval.heightZone === 'TOP_A' || prePostureDelta > 0.7 ? 0.24 : -0.02)
+          )
+        : targetY;
   // Realistic strike speed calibration when off-balance or rushing (no inside-box laser exemption)
   const gentlePaceCalib = strideSpeed > 3.8 || prePostureDelta > 0.45 ? 0.93 : 0.96;
   const calibratedBaseSpeed = baseSpeed * gentlePaceCalib;
@@ -990,6 +1015,35 @@ export function executeTacticalShot(
       finalLaunchZ = launchTargetZ;
     }
   }
+
+  const actualHeightTier: ShotHeightZone =
+    finalTargetY >= 1.38 ? 'TOP_A' : finalTargetY >= 0.52 ? 'MID' : 'LOW';
+  const actualShotHeightMode: 'LOW' | 'MID' | 'HIGH' =
+    actualHeightTier === 'TOP_A' ? 'HIGH' : actualHeightTier === 'LOW' ? 'LOW' : 'MID';
+  const actualCornerZone: ShotPostZone =
+    Math.abs(finalTargetZ) < 0.72
+      ? 'CENTER'
+      : Math.abs(p.z) >= 0.45 && Math.sign(finalTargetZ) === Math.sign(p.z)
+        ? 'NEAR'
+        : 'FAR';
+  const actualCornerLabel =
+    actualCornerZone === 'CENTER'
+      ? actualHeightTier === 'TOP_A'
+        ? 'Chính diện tầm cao'
+        : actualHeightTier === 'LOW'
+          ? 'Chính diện sệt'
+          : 'Chính diện tầm trung'
+      : actualCornerZone === 'NEAR'
+        ? actualHeightTier === 'TOP_A'
+          ? 'Góc gần chữ A'
+          : actualHeightTier === 'LOW'
+            ? 'Góc gần sệt'
+            : 'Góc gần tầm trung'
+        : actualHeightTier === 'TOP_A'
+          ? 'Góc xa chữ A'
+          : actualHeightTier === 'LOW'
+            ? 'Góc xa sệt'
+            : 'Góc xa tầm trung';
 
   hooks.shootBall(
     p,
@@ -1007,12 +1061,13 @@ export function executeTacticalShot(
       launchTargetX: finalLaunchX,
       launchTargetZ: finalLaunchZ,
       curveDirection,
-      shotHeightMode,
+      shotHeightMode: actualShotHeightMode,
       isOneTouch,
       aimPointsExp: expPoints,
-      bestCornerLabel: shotEval.bestCornerLabel,
-      shotCornerZone: shotEval.cornerZone,
-      shotHeightTier: shotEval.heightZone,
+      bestCornerLabel: actualCornerLabel,
+      shotCornerZone: actualCornerZone,
+      shotHeightTier: actualHeightTier,
+      scatterAlreadyApplied: true,
     }
   );
 }
@@ -3392,7 +3447,8 @@ export function updateOutfieldAI(
         if (p.role === 'CB') {
           px = dir === 1 ? Math.min(px, -1.2) : Math.max(px, 1.2);
         } else if (p.role === 'MF') {
-          px = clampFromOwn(dir, px, 9.5, 8.5);
+          const mfCap = computeMFRecoveryCeiling(p.team, players, b, half, p);
+          px = clampFromOwn(dir, px, 9.5, Math.max(8.5, HALF_L - mfCap.maxSupportProg));
         }
         p.intentX = px;
         p.intentZ = pz;
@@ -3422,7 +3478,8 @@ export function updateOutfieldAI(
         if (p.role === 'CB') {
           moveX = dir === 1 ? Math.min(moveX, -1.4) : Math.max(moveX, 1.4);
         } else if (p.role === 'MF') {
-          moveX = clampFromOwn(dir, moveX, 9.5, 8.5);
+          const mfCap = computeMFRecoveryCeiling(p.team, players, b, half, p);
+          moveX = clampFromOwn(dir, moveX, 9.5, Math.max(8.5, HALF_L - mfCap.maxSupportProg));
         }
         const distToGG = dist2D(p.x, p.z, moveX, moveZ);
         if (distToGG < 0.55) {
@@ -3480,15 +3537,18 @@ export function updateOutfieldAI(
                 topCBThreat.x * dir <= 1.5 &&
                 dist2D(p.intentX, p.intentZ, topCBThreat.x, topCBThreat.z) > 3.2
             ));
-        const mfOwnHalfThreatsCount =
-          p.role === 'MF' ? enemies.filter((e) => e.role !== 'GK' && e.x * dir <= 1.5).length : 0;
+        const mfCap = p.role === 'MF' ? computeMFRecoveryCeiling(p.team, players, b, half, p) : null;
         const mfNeedsAdjust =
           p.role === 'MF' &&
-          (p.intentX * dir > 9.8 ||
+          mfCap !== null &&
+          (p.intentX * dir > mfCap.maxSupportProg + 0.5 ||
+            (mfCap.remainingThreat !== undefined &&
+              p.intentX * dir > mfCap.remainingThreat.x * dir + 1.2 &&
+              dist2D(p.intentX, p.intentZ, mfCap.remainingThreat.x, mfCap.remainingThreat.z) > mfCap.maxRecoveryRadius + 0.35) ||
             (b.x - p.intentX) * dir < -5.5 ||
-            (mfOwnHalfThreatsCount >= 2 && p.intentX * dir > 2.2) ||
-            (b.x * dir < -2.0 && mfOwnHalfThreatsCount >= 1 && p.intentX * dir > 3.0) ||
-            (mfOwnHalfThreatsCount === 0 &&
+            (mfCap.ownHalfOppsCount >= 2 && p.intentX * dir > 2.4) ||
+            (b.x * dir < -2.0 && mfCap.ownHalfOppsCount >= 1 && p.intentX * dir > 3.0) ||
+            (mfCap.ownHalfOppsCount === 0 &&
               (incomingMarkedSelf || intentMinEnemyDist < 1.95 || (passLaneFromBall < 0.48 && nearestEnemyDist < 2.6))));
         if (fwNeedsBreakout || cbNeedsAdjust || mfNeedsAdjust) {
           p.intentTimer = 0;

@@ -199,7 +199,7 @@ describe('Match rules, seeded simulation, low-FPS timestep, and save/load', () =
     const storage = createMemoryStorage();
     vi.stubGlobal('localStorage', storage);
 
-    // 1. Legacy v1 migration (180s -> 600s) and v2 GK defaults -> v3
+    // 1. Legacy v1 migration (180s -> 360s) and v3 (600s -> 360s) -> v4
     const migrated = migrateSave({
       saveVersion: 1,
       referee: { matchDurationSec: 180 },
@@ -208,6 +208,13 @@ describe('Match rules, seeded simulation, low-FPS timestep, and save/load', () =
     expect(migrated.saveVersion).toBe(CURRENT_SAVE_VERSION);
     expect(migrated.referee.matchDurationSec).toBe(DEFAULT_BOOKGAME_CONFIG.referee.matchDurationSec);
     expect(migrated.gkAI.handReachMeters).toBe(DEFAULT_BOOKGAME_CONFIG.gkAI.handReachMeters);
+
+    const migratedV3 = migrateSave({
+      saveVersion: 3,
+      referee: { matchDurationSec: 600 },
+    });
+    expect(migratedV3.saveVersion).toBe(CURRENT_SAVE_VERSION);
+    expect(migratedV3.referee.matchDurationSec).toBe(360);
 
     // 2. Clamping out-of-range values
     const extreme = structuredClone(DEFAULT_BOOKGAME_CONFIG);
@@ -764,5 +771,98 @@ describe('Match rules, seeded simulation, low-FPS timestep, and save/load', () =
       sim.step(1 / 60);
     }
     expect(whistleSpy).toHaveBeenCalledWith(false);
+  });
+
+  it('v0.25.0: CORNER picks closest non-CB taker and waits for taker arrival before blowing resume whistle (no teleport)', () => {
+    const sound = new SoundEngine();
+    const whistleSpy = vi.spyOn(sound, 'playWhistle');
+    const sim = new FootballSimulation(DEFAULT_BOOKGAME_CONFIG, sound, [], undefined, [], undefined, [], undefined, null, 7777);
+
+    const startSetPiece = (sim as unknown as {
+      startSetPiece: (phase: 'CORNER', team: 'home' | 'away', x: number, z: number, label: string) => void;
+    }).startSetPiece.bind(sim);
+
+    // Place corner kick at attacking right corner; CB is closest to corner, MF/FW_R are far away
+    const cornerX = HALF_L;
+    const cornerZ = HALF_W;
+    const homeCB = sim.players.find((p) => p.id === 'home_CB')!;
+    const homeMF = sim.players.find((p) => p.id === 'home_MF')!;
+    const homeFWR = sim.players.find((p) => p.id === 'home_FW_R')!;
+    const homeFWL = sim.players.find((p) => p.id === 'home_FW_L')!;
+    homeCB.x = HALF_L - 1.5;
+    homeCB.z = HALF_W - 1.2;
+    homeFWR.x = -2.0;
+    homeFWR.z = -3.0;
+    homeMF.x = -4.0;
+    homeMF.z = -5.0;
+    homeFWL.x = -6.0;
+    homeFWL.z = -6.0;
+
+    startSetPiece('CORNER', 'home', cornerX, cornerZ, 'Phạt góc cho Đội Xanh');
+    whistleSpy.mockClear();
+
+    // Closest non-CB (home_FW_R) should take the corner, not CB
+    expect(sim.referee.takerId).toBe(homeFWR.id);
+
+    // Step past old 3.4s waitCap (~210 ticks -> 3.5s) while taker is still sprinting across pitch from (-2, -3)
+    for (let i = 0; i < 150; i++) {
+      sim.step(1 / 60);
+    }
+    const distAtMidRun = Math.hypot(homeFWR.x - cornerX, homeFWR.z - cornerZ);
+    if (distAtMidRun > 1.0) {
+      expect(sim.referee.phase).toBe('CORNER');
+      expect(whistleSpy).not.toHaveBeenCalledWith(false);
+    }
+
+    let lastDistBeforeWhistle = distAtMidRun;
+    for (let i = 0; i < 360 && sim.referee.phase === 'CORNER'; i++) {
+      lastDistBeforeWhistle = Math.hypot(homeFWR.x - cornerX, homeFWR.z - cornerZ);
+      sim.step(1 / 60);
+    }
+    expect(sim.referee.phase).toBe('PLAY');
+    expect(whistleSpy).toHaveBeenCalledWith(false);
+    // Must have physically reached corner spot before whistle/kick (zero mid-run teleport)
+    expect(lastDistBeforeWhistle).toBeLessThanOrEqual(1.1);
+  });
+
+  it('v0.26.0: sets 360s default match (180s per half, 2 halves = 6 min) and resets all simulation/player timers cleanly on Replay without freezing', { timeout: 20000 }, () => {
+    expect(DEFAULT_BOOKGAME_CONFIG.referee.matchDurationSec).toBe(360);
+
+    const sim = new FootballSimulation(DEFAULT_BOOKGAME_CONFIG, new SoundEngine(), [], undefined, [], undefined, [], undefined, null, 260);
+    // Advance until halftime after 180s active PLAY clock (accounting for set-piece & celebration clock pauses)
+    let halfReached = false;
+    for (let i = 0; i < 320 * 60; i++) {
+      sim.step(1 / 60);
+      if (sim.half === 2) {
+        halfReached = true;
+        break;
+      }
+    }
+    expect(halfReached).toBe(true);
+    expect(sim.clockSec).toBeLessThan(200);
+
+    // Dirty player dive & fatigue state, then call resetMatch ("Chơi lại")
+    const gk = sim.players.find((p) => p.role === 'GK')!;
+    const fw = sim.players.find((p) => p.role === 'FW_R')!;
+    gk.gkDiveTargetY = 1.82;
+    gk.actionDuration = 1.14;
+    gk.actionTimer = 0.85;
+    fw.stamina = 12;
+
+    sim.resetMatch();
+    expect(sim.half).toBe(1);
+    expect(sim.clockSec).toBe(0);
+    expect(sim.referee.phase).toBe('KICKOFF');
+    expect(gk.gkDiveTargetY).toBeUndefined();
+    expect(gk.actionDuration).toBe(0);
+    expect(fw.stamina).toBe(100);
+
+    // Verify stepping immediately runs players cleanly without freeze
+    const startClock = sim.clockSec;
+    for (let i = 0; i < 180; i++) {
+      sim.step(1 / 60);
+    }
+    expect(sim.clockSec).toBeGreaterThan(startClock + 1.0);
+    expect(sim.referee.phase).toBe('PLAY');
   });
 });

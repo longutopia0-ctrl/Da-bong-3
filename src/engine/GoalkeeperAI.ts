@@ -1,6 +1,7 @@
 import {
   BallEntity,
   BookGameConfig,
+  PlayerAnimState,
   PlayerEntity,
   TeamId,
 } from '../types/game';
@@ -161,6 +162,168 @@ export function predictBallAtPlaneWithSpin(
   };
 }
 
+function getGKDiveElevationTier(animState: PlayerAnimState): 0 | 1 | 2 | 3 | 4 {
+  if (animState.endsWith('High') && !animState.includes('DiagHigh')) return 4;
+  if (animState.includes('DiagHigh')) return 3;
+  if (animState.endsWith('Mid')) return 2;
+  if (animState.includes('DiagLow')) return 1;
+  return 0;
+}
+
+export function selectGKDiveAnimState(
+  isLeftRelativeToGK: boolean,
+  predY: number
+): { animState: PlayerAnimState; elevTier: 0 | 1 | 2 | 3 | 4; label: string } {
+  if (predY <= 0.52) {
+    return {
+      animState: isLeftRelativeToGK ? 'gkDiveLeftLow' : 'gkDiveRightLow',
+      elevTier: 0,
+      label: 'Bóng sệt góc xa — GK lăn xả hai tay thẳng cản phá!',
+    };
+  }
+  if (predY <= 0.92) {
+    return {
+      animState: isLeftRelativeToGK ? 'gkDiveLeftDiagLow' : 'gkDiveRightDiagLow',
+      elevTier: 1,
+      label: 'Bóng tầm thấp-chéo — GK bay xéo xuống cản phá!',
+    };
+  }
+  if (predY <= 1.32) {
+    return {
+      animState: isLeftRelativeToGK ? 'gkDiveLeftMid' : 'gkDiveRightMid',
+      elevTier: 2,
+      label: 'Bóng tầm ngang — GK bay ngang người hết tầm cản phá!',
+    };
+  }
+  if (predY <= 1.66) {
+    return {
+      animState: isLeftRelativeToGK ? 'gkDiveLeftDiagHigh' : 'gkDiveRightDiagHigh',
+      elevTier: 3,
+      label: 'Bóng tầm cao chéo — GK bay xéo lên cản phá!',
+    };
+  }
+  return {
+    animState: isLeftRelativeToGK ? 'gkDiveLeftHigh' : 'gkDiveRightHigh',
+    elevTier: 4,
+    label: 'Bóng góc cao chữ A — GK bay vươn tay góc cao cứu thua!',
+  };
+}
+
+export function sampleTrajectoryInterceptPoint(
+  ball: Pick<BallEntity, 'x' | 'y' | 'z' | 'vx' | 'vy' | 'vz' | 'spinY' | 'radius'>,
+  gk: PlayerEntity,
+  ownGoalX: number,
+  dir: number,
+  gravity: number,
+  turfFriction: number,
+  ballRestitution: number,
+  planePred: { predZ: number; predY: number; timeToPlane: number; straightPredZ: number }
+): {
+  predX: number;
+  predY: number;
+  predZ: number;
+  straightPredZ: number;
+  timeToPlane: number;
+  usingEarlierIntercept: boolean;
+} {
+  const planeX = (ball.x - gk.x) * dir > 0.15 ? gk.x : ownGoalX;
+  const baseDistToGoal = Math.max(0.75, (gk.x - ownGoalX) * dir);
+  const maxMeetDistFromGoal = Math.min(BOX_DEPTH - 0.35, baseDistToGoal + 1.45);
+  const minMeetDistFromGoal = Math.max(0.65, baseDistToGoal - 0.45);
+
+  const scorePoint = (px: number, py: number, pz: number, t: number): number => {
+    const latDist = Math.abs(pz - gk.z);
+    const heightPenalty =
+      py > 1.48 ? (py - 1.48) * 1.85 : py < 0.28 ? (0.28 - py) * 0.95 : 0;
+    const fwdShift = Math.abs(px - gk.x) * 0.24;
+    const earlyInterceptBonus = t / Math.max(0.24, planePred.timeToPlane);
+    return latDist * 1.35 + heightPenalty + fwdShift + earlyInterceptBonus * 0.18;
+  };
+
+  let bestScore = scorePoint(planeX, planePred.predY, planePred.predZ, planePred.timeToPlane);
+  let best = {
+    predX: planeX,
+    predY: planePred.predY,
+    predZ: planePred.predZ,
+    straightPredZ: planePred.straightPredZ,
+    timeToPlane: planePred.timeToPlane,
+    usingEarlierIntercept: false,
+  };
+
+  if ((ball.x - planeX) * dir <= 0 || ball.vx * dir >= -0.35) {
+    return best;
+  }
+
+  let px = ball.x;
+  let py = ball.y;
+  let pz = ball.z;
+  let vx = ball.vx;
+  let vy = ball.vy;
+  let vz = ball.vz;
+  let spinY = ball.spinY;
+  let t = 0;
+  const subDt = 0.02;
+  const maxSteps = 75;
+
+  for (let i = 0; i < maxSteps; i++) {
+    if (Math.hypot(vx, vz) > 1.8 && Math.abs(spinY) > 0.01) {
+      const magnusFactor = 0.165;
+      vx += -vz * spinY * magnusFactor * subDt;
+      vz += vx * spinY * magnusFactor * subDt;
+    }
+
+    vy -= gravity * subDt;
+    px += vx * subDt;
+    py += vy * subDt;
+    pz += vz * subDt;
+
+    if (py <= ball.radius) {
+      py = ball.radius;
+      vy = vy < -1.1 ? -vy * ballRestitution : 0;
+      const groundDamp = Math.pow(turfFriction, subDt * 60);
+      vx *= groundDamp;
+      vz *= groundDamp;
+      spinY *= Math.pow(0.94, subDt * 60);
+    } else {
+      const airDamp = Math.exp(-AIR_DRAG_RATE * subDt);
+      vx *= airDamp;
+      vz *= airDamp;
+    }
+
+    t += subDt;
+    if ((px - ownGoalX) * dir < minMeetDistFromGoal || vx * dir >= -0.2) break;
+
+    const fromGoal = (px - ownGoalX) * dir;
+    if (
+      t >= 0.05 &&
+      t <= planePred.timeToPlane &&
+      fromGoal >= minMeetDistFromGoal &&
+      fromGoal <= maxMeetDistFromGoal &&
+      Math.abs(pz) <= GOAL_WIDTH / 2 + 0.85 &&
+      py <= GOAL_HEIGHT + 0.65
+    ) {
+      const travelNeeded = Math.hypot((px - gk.x) * 0.9, Math.max(0, Math.abs(pz - gk.z) - 0.35));
+      const gkStepReachable = travelNeeded / 4.85 <= t * 0.98;
+      if (gkStepReachable || Math.abs(pz - gk.z) < Math.abs(planePred.predZ - gk.z) - 0.20) {
+        const s = scorePoint(px, py, pz, t);
+        if (s < bestScore - 0.14) {
+          bestScore = s;
+          best = {
+            predX: px,
+            predY: Math.max(ball.radius, py),
+            predZ: pz,
+            straightPredZ: ball.z + ball.vz * t,
+            timeToPlane: t,
+            usingEarlierIntercept: true,
+          };
+        }
+      }
+    }
+  }
+
+  return best;
+}
+
 interface GKReachCheck {
   hitZone: 'NONE' | 'GLOVE' | 'BODY' | 'LEG';
   edgeStretch: boolean;
@@ -199,8 +362,9 @@ function checkGKPhysicalContact(
   const handScale = clamp(handReachMeters / 0.74, 0.76, 1.32);
   const isJumpParry = gk.animState === 'gkJumpParry';
   const isDiving = gk.animState.startsWith('gkDive');
-  const isHighDive = gk.animState === 'gkDiveLeftHigh' || gk.animState === 'gkDiveRightHigh';
-  const isLeftDive = gk.animState === 'gkDiveLeftLow' || gk.animState === 'gkDiveLeftHigh';
+  const diveTier = isDiving ? getGKDiveElevationTier(gk.animState) : 0;
+  const isHighDive = diveTier >= 3;
+  const isLeftDive = gk.animState.includes('Left');
   const isSpread = gk.animState === 'gkSpread1v1';
   const isLegSave = gk.animState === 'gkLegSave';
   const p = gk.actionDuration > 0 ? clamp(1 - gk.actionTimer / gk.actionDuration, 0, 1) : 0;
@@ -216,8 +380,8 @@ function checkGKPhysicalContact(
   const sideX = rawSideX / sideLen;
   const sideZ = rawSideZ / sideLen;
 
-  // 1. Lying on turf (post-flight slide/push-up p > 0.48 or gkFall): strictly ground-level body only, NEVER swat high balls!
-  if ((isDiving && p > 0.48) || gk.animState === 'gkFall') {
+  // 1. Lying on turf (post-flight slide/push-up p > 0.54 or gkFall): strictly ground-level body only, NEVER swat high balls!
+  if ((isDiving && p > 0.54) || gk.animState === 'gkFall') {
     const maxHeight = gk.y + (gk.animState === 'gkFall' ? 0.52 : 0.56) * h;
     if (ball.y > maxHeight + ball.radius * 0.30) {
       return { hitZone: 'NONE', edgeStretch: false, reachRatio: 9, isLying: true };
@@ -247,19 +411,31 @@ function checkGKPhysicalContact(
     return { hitZone: 'NONE', edgeStretch: false, reachRatio: 9, isLying: true };
   }
 
-  // 2. Active dive flight (p <= 0.48): realistic outstretched arm + body capsule along actual dive trajectory
+  // 2. Active dive flight (p <= 0.54): realistic outstretched arm + body capsule across 5 elevation zones
   if (isDiving) {
-    const maxHeight = gk.y + (isHighDive ? 1.92 : 0.88) * h;
+    const maxHeightsByTier = [0.96, 1.24, 1.54, 1.82, 2.02];
+    const minGloveByTier = [0.16, 0.35, 0.68, 0.85, 0.98];
+    const maxGloveByTier = [1.02, 1.22, 1.52, 1.82, 2.02];
+    const maxHeight = gk.y + maxHeightsByTier[diveTier] * h;
     if (ball.y > maxHeight + ball.radius * 0.35) {
       return { hitZone: 'NONE', edgeStretch: false, reachRatio: 9, isLying: false };
     }
-    const hipY = gk.y + (isHighDive ? 0.45 : 0.28) * h;
-    const shoY = gk.y + (isHighDive ? 0.88 : 0.34) * h;
-    const gloveY = gk.y + (isHighDive ? 1.44 + 0.26 * handScale : 0.40) * h;
+    const timedY = gk.gkDiveTargetY ?? clamp(ball.y, 0.25, GOAL_HEIGHT);
+    const hipY = gk.y + (diveTier >= 3 ? 0.45 : diveTier === 2 ? 0.38 : 0.28) * h;
+    const gloveY = clamp(
+      timedY * 0.62 + clamp(ball.y, minGloveByTier[diveTier], maxGloveByTier[diveTier]) * 0.38,
+      gk.y + minGloveByTier[diveTier] * h,
+      gk.y + (maxGloveByTier[diveTier] + (isHighDive ? 0.16 * handScale : 0.04)) * h
+    );
+    const shoY = isHighDive
+      ? clamp(gloveY * 0.80, gk.y + 0.82 * h, gk.y + 1.32 * h)
+      : diveTier === 2
+        ? clamp(gloveY * 0.84, gk.y + 0.52 * h, gk.y + 1.02 * h)
+        : clamp(gloveY * 0.82, gk.y + 0.24 * h, gk.y + 0.78 * h);
 
-    const shoX = gk.x + fwdX * 0.20 + sideX * (isHighDive ? 0.38 : 0.44) * h;
-    const shoZ = gk.z + fwdZ * 0.20 + sideZ * (isHighDive ? 0.38 : 0.44) * h;
-    const gloveLen = (isHighDive ? 0.58 : 0.62) * handScale * h;
+    const shoX = gk.x + fwdX * 0.20 + sideX * (isHighDive ? 0.26 : 0.36) * h;
+    const shoZ = gk.z + fwdZ * 0.20 + sideZ * (isHighDive ? 0.26 : 0.36) * h;
+    const gloveLen = (isHighDive ? 0.62 : 0.64) * handScale * h;
     const gloveX = shoX + fwdX * 0.05 + sideX * gloveLen;
     const gloveZ = shoZ + fwdZ * 0.05 + sideZ * gloveLen;
 
@@ -460,15 +636,15 @@ function executeGKSaveOrParry(
   const ballSpeed = Math.hypot(ball.vx, ball.vy, ball.vz);
   const contact = checkGKPhysicalContact(gk, ball, gkAI.handReachMeters);
   const edgeStretch = contact.edgeStretch;
-  const dangerousCorner = Math.abs(ball.z) > GOAL_WIDTH * 0.30 || ball.y > 1.54;
+  const isTopACornerShot = Math.abs(ball.z) > GOAL_WIDTH * 0.29 && ball.y > 1.50;
 
-  if (edgeStretch && dangerousCorner && ballSpeed >= gkAI.parryPowerThreshold + 6.5) {
-    if (rng() < 0.12) {
+  if (isTopACornerShot && (edgeStretch || contact.reachRatio > 0.68) && ballSpeed >= 12.8) {
+    if (rng() < 0.24) {
       hooks.onShotTouchedByGK(gk.team, false);
       gk.cooldown = 0.45;
-      ball.vx *= 0.88;
-      ball.vz *= 0.92;
-      gk.lastActionLabel = 'GK chạm đầu ngón tay không kịp!';
+      ball.vx *= 0.90;
+      ball.vz *= 0.94;
+      gk.lastActionLabel = 'Góc chữ A quá hiểm — GK chạm đầu ngón tay không kịp!';
       return;
     }
   }
@@ -575,11 +751,11 @@ function executeGKSaveOrParry(
     return;
   }
 
-  // Leg / foot save deflection inside box: counted as valid physical save
+  // Leg / foot save deflection inside box: fast/wide low balls deflect with leg; light central ground balls scoop/hug cleanly
   const leftVecX = Math.cos(gk.yaw);
   const leftVecZ = -Math.sin(gk.yaw);
   const lateralOffset = (ball.x - gk.x) * leftVecX + (ball.z - gk.z) * leftVecZ;
-  if (contact.hitZone === 'LEG' && !isFriendlyPass) {
+  if (contact.hitZone === 'LEG' && !isFriendlyPass && (ballSpeed >= 10.2 || Math.abs(lateralOffset) > 0.34)) {
     hooks.onShotTouchedByGK(gk.team, false);
     hooks.onGKInterceptedBall(gk);
     const sideSign =
@@ -617,26 +793,28 @@ function executeGKSaveOrParry(
 
   // Catch vs Push calibration by zone:
   // - Passes from anyone inside own penalty box (incl. teammates <= 1.72m) -> catch cleanly into hands
-  // - Chest center (|lat| <= 0.28m, y in 0.45..1.42m): hug/catch light & medium straight shots cleanly
-  // - Left/Right outstretched hand reach (|lat| > 0.28m): push/parry wide unless gentle slow ball
-  // - Head height / Top-A corner (> 1.44m or gkJumpParry): push/tip away
-  const isChestCenter = Math.abs(lateralOffset) <= 0.28 && ball.y >= 0.45 && ball.y <= 1.42;
-  const isSideHandReach = !isChestCenter && ball.y <= 1.44;
+  // - Chest/waist center (|lat| <= 0.34m, y in 0.32..1.46m): hug/catch light & medium straight shots cleanly
+  // - Light central ground scoop (|lat| <= 0.34m, ballSpeed < 10.2) -> scoop/hug cleanly instead of kicking away
+  // - Left/Right outstretched hand reach (|lat| > 0.34m): push/parry wide unless gentle slow ball
+  // - Head height / Top-A corner (> 1.48m or gkJumpParry): push/tip away
+  const isChestCenter = Math.abs(lateralOffset) <= 0.34 && ball.y >= 0.32 && ball.y <= 1.46;
+  const isSideHandReach = !isChestCenter && ball.y <= 1.48;
   const tooHighToCatch =
     ball.y > 1.72 ||
-    (!isFriendlyPass && (ball.y > 1.44 || (ball.y > 1.38 && ballSpeed >= 9.5))) ||
+    isTopACornerShot ||
+    (!isFriendlyPass && (ball.y > 1.48 || (ball.y > 1.40 && ballSpeed >= 10.2))) ||
     (gk.animState === 'gkJumpParry' && ball.y > 1.42);
   const tooFastToHold =
     !isFriendlyPass &&
     (ballSpeed > gkAI.parryPowerThreshold ||
-      (isSideHandReach && (ballSpeed > 9.6 || edgeStretch)) ||
+      (isSideHandReach && (ballSpeed > 10.0 || edgeStretch)) ||
       (edgeStretch && ballSpeed > Math.max(12.2, gkAI.parryPowerThreshold * 0.80)));
   const enemyDangerClose =
     !isFriendlyPass &&
     players.length > 0 &&
-    ((nearestEnemyBallDist < 1.85 && (ballSpeed > 7.5 || edgeStretch || gkVision.screened)) ||
-      (nearestEnemyGKDist < 1.75 &&
-        (ballSpeed > 8.2 || ball.y > 1.32 || ball.y < 0.28 || edgeStretch)));
+    ((nearestEnemyBallDist < 1.58 && (ballSpeed > 9.4 || edgeStretch || gkVision.screened)) ||
+      (nearestEnemyGKDist < 1.48 &&
+        (ballSpeed > 9.8 || ball.y > 1.38 || edgeStretch)));
 
   if (tooHighToCatch || tooFastToHold || enemyDangerClose) {
     hooks.onShotTouchedByGK(gk.team, false);
@@ -1064,6 +1242,9 @@ export function updateGoalkeeperAI(
   hooks: GKHooks,
   rng: RandomFn = Math.random
 ) {
+  if (!gk.animState.startsWith('gkDive') && gk.gkDiveTargetY !== undefined) {
+    delete gk.gkDiveTargetY;
+  }
   const dir = getTeamDir(gk.team, half);
   const ownGoalX = -dir * HALF_L;
   const minBoxX = dir === 1 ? -HALF_L + 0.65 : HALF_L - (BOX_DEPTH - 0.35);
@@ -1261,36 +1442,65 @@ export function updateGoalkeeperAI(
       ballSpeed < 8.5
   );
 
+  const gravity = config.physics?.gravity ?? 22.0;
+  const turfFriction = config.physics?.turfFriction ?? 0.985;
+  const ballRestitution = config.physics?.ballRestitution ?? 0.68;
+
   if (ballMovingTowardGoal && gkSeesBall && distToGoalLine < reactionDist && !ball.inGKHandsId && !isFriendlyBackPassOutsideBox) {
     const planePred = predictBallAtPlaneWithSpin(
       ball,
       (ball.x - gk.x) * dir > 0.15 ? gk.x : ownGoalX,
       dir,
-      config.physics.gravity,
-      config.physics.turfFriction,
-      config.physics.ballRestitution
+      gravity,
+      turfFriction,
+      ballRestitution
     );
-    const timeToPlane = planePred.timeToPlane;
+    const intercept = sampleTrajectoryInterceptPoint(
+      ball,
+      gk,
+      ownGoalX,
+      dir,
+      gravity,
+      turfFriction,
+      ballRestitution,
+      planePred
+    );
+    const timeToPlane = intercept.timeToPlane;
     if (timeToPlane < reactionWindow) {
-      const spinBlend = isFarOutsideBoxLongShot ? 1.0 : isLongRangeShot ? 0.96 : isCloseRocketShot ? 0.72 : 0.90;
-      const predZ = planePred.straightPredZ + (planePred.predZ - planePred.straightPredZ) * spinBlend;
-      const predY = planePred.predY;
+      const hasNotableSpin = Math.abs(ball.spinY) >= 0.75;
+      const spinBlend = hasNotableSpin
+        ? isCloseRocketShot
+          ? 0.88
+          : 1.0
+        : isFarOutsideBoxLongShot
+          ? 1.0
+          : isLongRangeShot
+            ? 0.96
+            : isCloseRocketShot
+              ? 0.78
+              : 0.92;
+      const predZ = intercept.straightPredZ + (intercept.predZ - intercept.straightPredZ) * spinBlend;
+      const predY = intercept.predY;
+      const predX = intercept.predX;
 
       if (Math.abs(predZ) <= GOAL_WIDTH / 2 + 0.95 && predY <= GOAL_HEIGHT + 0.72) {
         const dz = predZ - gk.z;
-        const spinShiftZ = planePred.predZ - planePred.straightPredZ;
-        const standingArmReach = 0.56 * clamp(config.gkAI.handReachMeters / 0.80, 0.80, 1.32);
-        const isCurvingThreat =
-          Math.abs(ball.spinY) >= 1.25 && (Math.abs(spinShiftZ) > 0.12 || Math.abs(ball.spinY) * ballSpeed >= 32.0);
-        const inStraightStandingReach =
-          Math.abs(dz) <= standingArmReach &&
-          predY <= 1.48 * gk.heightScale &&
-          !isCurvingThreat;
-        const isOutOfStandingCornerOrHigh =
-          !inStraightStandingReach &&
-          (Math.abs(dz) > standingArmReach ||
-            isCurvingThreat ||
-            (predY > 1.48 * gk.heightScale && Math.abs(dz) > 0.24));
+        const absDz = Math.abs(dz);
+        const spinShiftZ = intercept.predZ - intercept.straightPredZ;
+        const standingArmReach = 0.66 * clamp(config.gkAI.handReachMeters / 0.80, 0.80, 1.32);
+        const footStepSpeed = isLongRangeShot ? 5.15 : 4.85;
+        const lateralMoveNeeded = Math.max(0, absDz - 0.36);
+        const footMoveTime = 0.08 + lateralMoveNeeded / footStepSpeed;
+        const reachableOnFoot =
+          predY <= 1.56 * gk.heightScale &&
+          (absDz <= standingArmReach || (footMoveTime <= timeToPlane * 0.90 && ballSpeed < 15.2));
+        const isCurvingOutOfReach =
+          Math.abs(ball.spinY) >= 1.25 && Math.abs(spinShiftZ) > 0.18 && !reachableOnFoot;
+        const isOutOfReachCornerOrHigh =
+          !reachableOnFoot &&
+          (absDz > standingArmReach ||
+            isCurvingOutOfReach ||
+            predY > 1.56 * gk.heightScale);
 
         if (
           canGKReachBall(gk, ball, half, config.gkAI.handReachMeters) &&
@@ -1302,7 +1512,7 @@ export function updateGoalkeeperAI(
         }
 
         // Realistic human reflex limits: screened surprise shots or extreme close-range rockets (>18.5 m/s) beat dive reaction
-        if (((isCloseRocketShot && ballSpeed >= 18.5) || isSurpriseScreenedShot) && timeToPlane < 0.21 && Math.abs(dz) > 0.62) {
+        if (((isCloseRocketShot && ballSpeed >= 18.5) || isSurpriseScreenedShot) && timeToPlane < 0.21 && absDz > 0.62) {
           const lateFrac = clamp((timeToPlane - 0.06) / 0.16, 0.16, 0.50);
           const lateVz = clamp(dz * 2.4 * lateFrac, -2.2, 2.2);
           gk.vx = 0;
@@ -1317,21 +1527,23 @@ export function updateGoalkeeperAI(
           return;
         }
 
+        // Overhead jump parry ONLY when genuinely above standing arm reach (straight overhead "góc thẳng trên đầu")
         if (
-          predY > 1.38 &&
-          (ballSpeed >= 8.8 || predY > 1.56) &&
-          Math.abs(dz) <= 0.88 &&
-          timeToPlane <= 0.38 &&
+          predY > 1.66 * gk.heightScale &&
+          (ballSpeed >= 8.8 || predY > 1.74) &&
+          absDz <= 0.78 &&
+          timeToPlane <= 0.36 &&
           gk.actionTimer <= 0 &&
           gk.diveCooldown <= 0
         ) {
           gk.animState = 'gkJumpParry';
-          gk.vy = clamp(3.85 + (predY - 1.35) * 2.1, 3.85, 5.45);
+          gk.gkDiveTargetY = clamp(predY, 1.55, GOAL_HEIGHT + 0.18);
+          gk.vy = clamp(3.35 + (predY - 1.52) * 1.45, 3.35, 4.45);
           gk.y = Math.max(gk.y, 0.06);
-          gk.vz = clamp(dz * 4.0, -3.7, 3.7);
-          gk.vx = 0;
-          gk.actionDuration = 0.52;
-          gk.actionTimer = 0.52;
+          gk.vz = clamp(dz * 3.4, -3.1, 3.1);
+          gk.vx = dir * 0.10;
+          gk.actionDuration = 0.68;
+          gk.actionTimer = 0.68;
           gk.diveCooldown = 2.00;
           gk.targetYaw = Math.atan2(ball.x - gk.x, ball.z - gk.z);
           gk.yaw = moveAngleToward(gk.yaw, gk.targetYaw, 11.2 * dt);
@@ -1339,71 +1551,81 @@ export function updateGoalkeeperAI(
           return;
         }
 
-        // Priority diving ONLY for out-of-reach corners, curving shots, or wide Top-A balls (straight shots stay standing!)
-        const diveWindow = clamp(0.19 + Math.abs(dz) * 0.11, 0.25, 0.39);
+        // Priority diving ONLY when shot is genuinely too far/fast/curving out of foot reach
+        const isTopACorner = predY > 1.50 && Math.abs(predZ) > GOAL_WIDTH * 0.29;
+        const diveWindow = clamp(0.19 + absDz * 0.11, 0.25, 0.39) * (isTopACorner && ballSpeed >= 14.5 ? 0.92 : 1.0);
         const shouldDiveNow =
-          isOutOfStandingCornerOrHigh &&
+          isOutOfReachCornerOrHigh &&
           timeToPlane <= diveWindow &&
           gk.actionTimer <= 0 &&
           gk.diveCooldown <= 0;
 
         if (shouldDiveNow) {
-          const diveDirZ = Math.abs(dz) > 0.14 ? dz : spinShiftZ !== 0 ? spinShiftZ : predZ >= 0 ? 1 : -1;
+          const diveDirZ = absDz > 0.14 ? dz : spinShiftZ !== 0 ? spinShiftZ : predZ >= 0 ? 1 : -1;
           const isLeftRelativeToGK = (dir === 1 && diveDirZ < 0) || (dir === -1 && diveDirZ > 0);
-          // High Top-A shots use diagonal upward dive (bay xéo lên góc cao); low/mid shots use fast turf dive (lăn xả)
-          const isHigh = predY > 1.32 && (ballSpeed >= 8.8 || predY > 1.48 || isCurvingThreat);
-          gk.animState = isLeftRelativeToGK
-            ? isHigh
-              ? 'gkDiveLeftHigh'
-              : 'gkDiveLeftLow'
-            : isHigh
-              ? 'gkDiveRightHigh'
-              : 'gkDiveRightLow';
-          if (isHigh) {
-            gk.vy = clamp(3.75 + (predY - 1.25) * 1.9, 3.75, 5.15);
+          const diveChoice = selectGKDiveAnimState(isLeftRelativeToGK, predY);
+          gk.animState = diveChoice.animState;
+          gk.gkDiveTargetY = clamp(predY, 0.20, GOAL_HEIGHT + 0.08);
+          if (diveChoice.elevTier === 4) {
+            gk.vy = clamp(3.12 + (predY - 1.52) * 1.15, 3.12, 3.85);
             gk.y = Math.max(gk.y, 0.06);
+          } else if (diveChoice.elevTier === 3) {
+            gk.vy = clamp(2.45 + (predY - 1.22) * 1.0, 2.45, 2.95);
+            gk.y = Math.max(gk.y, 0.05);
+          } else if (diveChoice.elevTier === 2) {
+            gk.vy = clamp(1.65 + (predY - 0.80) * 0.75, 1.65, 2.15);
+            gk.y = Math.max(gk.y, 0.04);
+          } else if (diveChoice.elevTier === 1) {
+            gk.vy = 1.05;
+            gk.y = Math.max(gk.y, 0.03);
           }
-          // 0.43s active reach arc + 0.47s turf slide & push-up recovery, followed by 2.05s dive cooldown (no dive spam)
-          gk.actionDuration = 0.90;
-          gk.actionTimer = 0.90;
+          // Slower airborne glide (0.62s) + gentle slow descent + turf push-up recovery (1.14s total)
+          gk.actionDuration = 1.14;
+          gk.actionTimer = 1.14;
           gk.diveCooldown = 2.05;
           gk.targetYaw = Math.atan2(ball.x - gk.x, ball.z - gk.z);
-          gk.yaw = moveAngleToward(gk.yaw, gk.targetYaw, 11.2 * dt);
-          const farBonus = isFarOutsideBoxLongShot ? 1.07 : 1.0;
-          const rocketCap = isCloseRocketShot ? 5.25 : 6.25;
-          const requiredLateralSpeed = (Math.max(0.85, Math.abs(dz)) / Math.max(0.20, timeToPlane)) * farBonus;
-          gk.vz = Math.sign(diveDirZ) * clamp(requiredLateralSpeed, 3.85, rocketCap);
-          gk.vx = dir * clamp(0.25 + Math.abs(dz) * 0.20, 0.25, 0.65);
+          gk.yaw = moveAngleToward(gk.yaw, gk.targetYaw, 10.2 * dt);
+          const farBonus = isFarOutsideBoxLongShot ? 1.05 : 1.0;
+          const rocketCap = isTopACorner ? 4.05 : isCloseRocketShot ? 4.15 : 4.45;
+          const requiredLateralSpeed = (Math.max(0.75, absDz) / Math.max(0.28, timeToPlane * 1.18)) * farBonus;
+          gk.vz = Math.sign(diveDirZ) * clamp(requiredLateralSpeed, 2.45, rocketCap);
+          gk.vx = dir * clamp(0.18 + absDz * 0.14, 0.18, 0.45);
           gk.lastActionLabel = gkVision.screened
             ? 'GK bị che tầm nhìn, bay người muộn!'
-            : isCurvingThreat
-              ? 'Bóng xoáy nguy hiểm — GK bay người cản phá!'
-              : isHigh
-                ? 'Bóng góc cao chữ A — GK bay xéo lên góc cao cứu thua!'
-                : 'Bóng sệt góc xa — GK lăn xả hai tay thẳng cản phá!';
+            : isCurvingOutOfReach
+              ? 'Bóng xoáy xa tầm — GK bay người cản phá!'
+              : diveChoice.label;
           return;
         }
 
-        // Straight shot within standing/foot reach or early flight tracking: step cleanly without diving
+        // Reachable on foot or intercepting easier early point along flight: step forward/side cleanly (NO needless dive!)
         const farReflexMult = isFarOutsideBoxLongShot ? 1.07 : 1.0;
-        const stepSpeedCap = (isLongRangeShot ? 4.95 : 4.65) * farReflexMult;
-        const stepVz = clamp(dz * (isLongRangeShot ? 5.2 : 4.8) * farReflexMult, -stepSpeedCap, stepSpeedCap);
-        gk.vx = 0;
+        const stepSpeedCap = (isLongRangeShot ? 5.05 : 4.80) * farReflexMult;
+        const stepVx = intercept.usingEarlierIntercept
+          ? clamp((predX - gk.x) * 3.0, -2.2, 2.2)
+          : 0;
+        const stepVz = clamp(dz * (isLongRangeShot ? 5.2 : 4.85) * farReflexMult, -stepSpeedCap, stepSpeedCap);
+        gk.vx = stepVx;
         gk.vz = stepVz;
+        gk.x = clamp(gk.x + gk.vx * dt, minBoxX, maxBoxX);
         gk.z = clamp(gk.z + gk.vz * dt, -BOX_WIDTH * 0.44, BOX_WIDTH * 0.44);
-        gk.animState = Math.abs(stepVz) > 0.45 ? 'run' : 'gkReady';
+        gk.animState = Math.hypot(stepVx, stepVz) > 0.42 ? 'run' : 'gkReady';
         gk.targetYaw = Math.atan2(ball.x - gk.x, ball.z - gk.z);
         gk.yaw = moveAngleToward(gk.yaw, gk.targetYaw, 10.5 * farReflexMult * dt);
         gk.lastActionLabel =
-          isCurvingThreat
-            ? 'GK đọc quỹ đạo xoáy chuẩn bị bay người!'
-            : inStraightStandingReach
-              ? 'Bóng thẳng trong tầm — GK đứng chắc đón ôm/đẩy bóng!'
-              : predY > 1.42 && ballSpeed >= 9.0
-                ? 'GK canh điểm rơi chuẩn bị bay xéo góc cao!'
-                : isFarOutsideBoxLongShot
-                  ? 'GK phản xạ sút xa chuẩn bị cản phá!'
-                  : 'GK bước đón bắt gọn bóng!';
+          hasNotableSpin && reachableOnFoot
+            ? 'GK đọc quỹ đạo xoáy di chuyển tới điểm dễ bắt ôm gọn bóng!'
+            : intercept.usingEarlierIntercept && reachableOnFoot
+              ? 'GK bước lên đón điểm dễ bắt trên quỹ đạo bóng!'
+              : isCurvingOutOfReach
+                ? 'GK đọc quỹ đạo xoáy chuẩn bị bay người!'
+                : reachableOnFoot
+                  ? 'Bóng trong tầm chân — GK di chuyển đón bắt gọn!'
+                  : predY > 1.42 && ballSpeed >= 9.0
+                    ? 'GK canh điểm rơi chuẩn bị bay xéo góc cao!'
+                    : isFarOutsideBoxLongShot
+                      ? 'GK phản xạ sút xa chuẩn bị cản phá!'
+                      : 'GK bước đón bắt gọn bóng!';
         return;
       }
     }
@@ -1799,35 +2021,37 @@ export function updateGoalkeeperAI(
       gk.lastActionLabel = 'Đối thủ vào vạch vôi — GK dâng khép góc!';
     }
   } else if (enemyFWThreatClose && enemyCarrier && !ball.inGKHandsId) {
-    // Opponent entered outer box line: close along carrier's stance & shot ray, pinning near post when angled wide
+    // Opponent entered outer box line: close angle & keep ~1 arm-span (~0.75m) inside near post on wide attacks
+    const armSpanBuffer = clamp(config.gkAI.handReachMeters * 0.90, 0.72, 0.86);
+    const maxNearPostZ = Math.max(0.45, GOAL_WIDTH * 0.5 - armSpanBuffer);
     const rayDx = enemyCarrier.x - ownGoalX;
     const rayDz = enemyCarrier.z;
     const rayLen = Math.max(0.5, Math.hypot(rayDx, rayDz));
-    const desiredClosingGap = clamp(rayLen - 1.85, 1.55, BOX_DEPTH - 0.55);
+    const desiredClosingGap = clamp(rayLen - 1.75, 1.85, BOX_DEPTH - 0.50);
     const lookDx = Math.sin(enemyCarrier.yaw);
     const lookDz = Math.cos(enemyCarrier.yaw);
     let stanceBiasZ = 0;
     if (lookDx * dir < -0.15) {
       const tGoal = Math.abs(ownGoalX - enemyCarrier.x) / Math.max(0.2, Math.abs(lookDx));
-      const aimAtGoalZ = clamp(enemyCarrier.z + lookDz * clamp(tGoal, 0, 10), -GOAL_WIDTH * 0.46, GOAL_WIDTH * 0.46);
+      const aimAtGoalZ = clamp(enemyCarrier.z + lookDz * clamp(tGoal, 0, 10), -maxNearPostZ, maxNearPostZ);
       stanceBiasZ = (aimAtGoalZ - (rayDz / rayLen) * desiredClosingGap) * 0.25;
     }
     targetX = clamp(ownGoalX + (rayDx / rayLen) * desiredClosingGap, minBoxX, maxBoxX);
     let closeZ = (rayDz / rayLen) * desiredClosingGap + stanceBiasZ;
     if (Math.abs(enemyCarrier.z) > GOAL_WIDTH * 0.45) {
       const nearSign = Math.sign(enemyCarrier.z);
-      const nearPostZ = nearSign * (GOAL_WIDTH * 0.48);
+      const nearGuardZ = nearSign * maxNearPostZ;
       const tDepth = clamp(desiredClosingGap / Math.max(1.2, Math.abs(rayDx)), 0, 1);
-      const nearLineZ = clamp(nearPostZ + (enemyCarrier.z - nearPostZ) * tDepth, -GOAL_WIDTH * 0.48, GOAL_WIDTH * 0.48);
-      closeZ = closeZ * 0.42 + nearLineZ * 0.58;
+      const nearLineZ = clamp(nearGuardZ + (enemyCarrier.z - nearGuardZ) * tDepth * 0.55, -maxNearPostZ, maxNearPostZ);
+      closeZ = closeZ * 0.48 + nearLineZ * 0.52;
     }
-    targetZ = clamp(closeZ, -BOX_WIDTH * 0.44, BOX_WIDTH * 0.44);
+    targetZ = clamp(closeZ, -maxNearPostZ, maxNearPostZ);
     if (dist2D(gk.x, gk.z, enemyCarrier.x, enemyCarrier.z) <= 2.35) {
       gk.animState = 'gkSpread1v1';
     }
     gk.lastActionLabel =
       Math.abs(enemyCarrier.z) > GOAL_WIDTH * 0.45
-        ? 'Đối thủ góc biên — GK dâng khép góc gần thật kín!'
+        ? 'Đối thủ góc biên — GK dâng nhẹ khép góc cách cột 1 sải tay!'
         : 'Đối thủ vào vạch vôi ngoài — GK dâng khép góc theo hướng đứng!';
   } else if (sweeperRush) {
     targetX = clamp(ball.x, minBoxX, maxBoxX);
@@ -1850,22 +2074,27 @@ export function updateGoalkeeperAI(
     targetZ = clamp(ball.z, -BOX_WIDTH * 0.44, BOX_WIDTH * 0.44);
     gk.lastActionLabel = 'GK ra bắt gọn bóng trong vạch cấm';
   } else {
-    // Opponent outside outer penalty box line: stay compact near goal, compute exact 2-post shooting bisector & seal tight near-post angles!
+    // Higher off-line GK stance ("đứng cao vạch vôi"), subtle advance as carrier approaches to narrow angles,
+    // straight Ball-Line bisector on distant threats, and ~1 arm-span safety buffer inside near post on wide flanks!
     const narrow = config.gkAI.angleNarrowStrength;
+    const armSpanBuffer = clamp(config.gkAI.handReachMeters * 0.90, 0.72, 0.86);
+    const maxNearPostZ = Math.max(0.45, GOAL_WIDTH * 0.5 - armSpanBuffer);
     const carrierControlsBall = Boolean(enemyCarrier && dist2D(enemyCarrier.x, enemyCarrier.z, ball.x, ball.z) < 2.6);
     const refX = carrierControlsBall && enemyCarrier ? enemyCarrier.x * 0.65 + ball.x * 0.35 : ball.x;
     const refZ = carrierControlsBall && enemyCarrier ? enemyCarrier.z * 0.65 + ball.z * 0.35 : ball.z;
     const rayDx = Math.max(1.1, (refX - ownGoalX) * dir);
     const rayDist = Math.hypot(rayDx, refZ);
-    const threatCloseFactor = clamp(1 - rayDist / 18.0, 0, 1);
+    const threatCloseFactor = clamp(1 - rayDist / 16.5, 0, 1);
+    const isFarStance = rayDist >= 10.5;
+    const isWideWingAngle = !isFarStance && Math.abs(refZ) > GOAL_WIDTH * 0.45;
 
-    // Compact defensive zone near goal (0.95m..1.85m), stepping tight onto goal line on wide wing angles
-    const isWideWingAngle = Math.abs(refZ) > GOAL_WIDTH * 0.45;
     const holdDepth = teamHasBall
-      ? clamp(1.10 + (dist2D(ball.x, ball.z, ownGoalX, 0) < 11.0 ? 0.42 : 0.12), 1.05, 1.65)
+      ? clamp(1.65 + (dist2D(ball.x, ball.z, ownGoalX, 0) < 11.0 ? 0.55 : 0.25), 1.60, 2.35)
       : isWideWingAngle
-        ? clamp(0.85 + threatCloseFactor * 0.45, 0.85, 1.35)
-        : clamp(0.95 + narrow * (0.38 + threatCloseFactor * 0.48), 0.95, 1.85);
+        ? clamp(1.80 + threatCloseFactor * 0.65, 1.80, 2.50)
+        : isFarStance
+          ? clamp(2.15 + narrow * 0.45, 2.05, 2.75)
+          : clamp(2.25 + narrow * (0.28 + threatCloseFactor * 0.70), 2.15, 3.25);
     targetX = clamp(ownGoalX + dir * holdDepth, minBoxX, maxBoxX);
 
     // True angular bisector of left/right goal posts from (refX, refZ)
@@ -1891,34 +2120,39 @@ export function updateGoalkeeperAI(
       let aimedGoalZ = exactBisectorZ;
       if (lookDx * dir < -0.15) {
         const tGoal = Math.abs(ownGoalX - enemyCarrier.x) / Math.max(0.2, Math.abs(lookDx));
-        aimedGoalZ = clamp(enemyCarrier.z + lookDz * clamp(tGoal, 0, 14), -GOAL_WIDTH * 0.46, GOAL_WIDTH * 0.46);
+        aimedGoalZ = clamp(enemyCarrier.z + lookDz * clamp(tGoal, 0, 14), -maxNearPostZ, maxNearPostZ);
       }
-      const footLaneBias = -footThreat.strongFootShadeZ * 0.35;
-      carrierStanceAimZ = aimedGoalZ * 0.42 + exactBisectorZ * 0.58 + footLaneBias;
+      const footLaneBias = -footThreat.strongFootShadeZ * 0.30;
+      carrierStanceAimZ = aimedGoalZ * 0.38 + exactBisectorZ * 0.62 + footLaneBias;
     }
 
     let blendedZ: number;
     if (isWideWingAngle) {
-      // Wide / wing angle: pin tight to the near post ray ("khép góc thật kín") with zero bait gap!
+      // Keep ~1 arm-span (~0.75m) inside near post while stepping up slightly ("không khép sát cột quá, giữ cách 1 sải tay")
       const nearSign = Math.sign(refZ);
-      const nearPostZ = nearSign * (GOAL_WIDTH * 0.48);
+      const nearGuardZ = nearSign * maxNearPostZ;
       const tDepth = clamp(holdDepth / rayDx, 0, 1);
-      const nearPostLineZ = clamp(nearPostZ + (refZ - nearPostZ) * tDepth, -GOAL_WIDTH * 0.48, GOAL_WIDTH * 0.48);
-      blendedZ = exactBisectorZ * 0.25 + carrierStanceAimZ * 0.15 + nearPostLineZ * 0.60;
-      if (Math.abs(blendedZ) < Math.abs(nearPostLineZ) - 0.12 && Math.sign(blendedZ) === nearSign) {
-        blendedZ = nearPostLineZ - nearSign * 0.10;
+      const nearPostLineZ = clamp(nearGuardZ + (refZ - nearGuardZ) * tDepth * 0.45, -maxNearPostZ, maxNearPostZ);
+      blendedZ = exactBisectorZ * 0.45 + carrierStanceAimZ * 0.15 + nearPostLineZ * 0.40;
+      if (Math.abs(blendedZ) > maxNearPostZ) {
+        blendedZ = nearGuardZ;
       }
+    } else if (isFarStance) {
+      // Opponent far away -> stand straight down the Ball-Line bisector ready to scoop/catch cleanly
+      blendedZ = exactBisectorZ * 0.78 + carrierStanceAimZ * 0.22;
     } else {
       const baitSign = Math.abs(refZ) < 0.05 ? -dir : refZ > 0 ? -1 : 1;
-      const baitOffset = baitSign * config.gkAI.baitOpenBias * 0.38;
+      const baitOffset = baitSign * config.gkAI.baitOpenBias * 0.28;
       blendedZ = exactBisectorZ * 0.65 + carrierStanceAimZ * 0.35 + baitOffset;
     }
-    targetZ = clamp(blendedZ, -GOAL_WIDTH * 0.48, GOAL_WIDTH * 0.48);
+    targetZ = clamp(blendedZ, -maxNearPostZ, maxNearPostZ);
     gk.lastActionLabel = teamHasBall
-      ? 'GK giữ vị trí gần khung thành an toàn'
+      ? 'GK đứng cao hợp lý trong vòng cấm an toàn'
       : isWideWingAngle
-        ? 'GK giữ góc, khép góc biên thật kín chống sút góc hẹp'
-        : 'GK giữ góc, che góc theo hướng đứng người giữ bóng';
+        ? 'GK dâng nhẹ giữ góc biên cách cột 1 sải tay chống mở góc xa'
+        : isFarStance
+          ? 'GK đứng cao vạch vôi theo góc thẳng đón bắt gọn'
+          : 'GK dâng nhẹ thu hẹp khoảng cách & che góc theo người giữ bóng';
   }
 
   if (!ball.inGKHandsId && ballInOwnBox && canGKReachBall(gk, ball, half, config.gkAI.handReachMeters) && gk.cooldown <= 0) {

@@ -26,7 +26,14 @@ export interface BallPhysicsCallbacks {
 
 export function applyPlayerGravity(p: PlayerEntity, gravity: number, dt: number) {
   if (p.y > 0 || p.vy !== 0) {
-    p.vy -= gravity * dt;
+    const isSlowGKDescent =
+      p.role === 'GK' &&
+      p.actionTimer > 0 &&
+      (p.animState.startsWith('gkDive') || p.animState === 'gkJumpParry');
+    const effGravity = isSlowGKDescent
+      ? gravity * (p.animState === 'gkJumpParry' ? 0.64 : 0.54)
+      : gravity;
+    p.vy -= effGravity * dt;
     p.y += p.vy * dt;
     if (p.y <= 0) {
       p.y = 0;

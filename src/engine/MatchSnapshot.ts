@@ -363,6 +363,9 @@ export function validateAndRestoreSnapshot(
           ? { ...sp.offballRun }
           : null,
       isEjected: Boolean(sp.isEjected),
+      ...(typeof sp.gkDiveTargetY === 'number' && Number.isFinite(sp.gkDiveTargetY)
+        ? { gkDiveTargetY: sp.gkDiveTargetY }
+        : {}),
       lastActionLabel: typeof sp.lastActionLabel === 'string' ? sp.lastActionLabel : 'Sẵn sàng',
     });
   }

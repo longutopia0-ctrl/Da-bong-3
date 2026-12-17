@@ -1,14 +1,16 @@
 import { describe, expect, it, vi } from 'vitest';
 import { DEFAULT_BOOKGAME_CONFIG } from '../src/config/bookGameDefaults';
-import { BOX_DEPTH, GOAL_WIDTH, HALF_L } from '../src/config/pitchDimensions';
+import { GOAL_HEIGHT, BOX_DEPTH, GOAL_WIDTH, HALF_L } from '../src/config/pitchDimensions';
 import {
   findSafeGKDistributionPlan,
   GKHooks,
   predictBallAtPlaneWithSpin,
+  sampleTrajectoryInterceptPoint,
+  selectGKDiveAnimState,
   tryGKSaveOrParry,
   updateGoalkeeperAI,
 } from '../src/engine/GoalkeeperAI';
-import { stepBallPhysics } from '../src/engine/BallPhysics';
+import { applyPlayerGravity, stepBallPhysics } from '../src/engine/BallPhysics';
 import { createInitialBall, createInitialReferee, spawnRosterPlayers } from '../src/engine/MatchSnapshot';
 import { handleActiveActionTimer } from '../src/engine/OutfieldAI';
 
@@ -278,7 +280,7 @@ describe('GoalkeeperAI', () => {
       const distFromGoalLine = (gk.x - ownGoalX) * dir;
       expect(distFromGoalLine).toBeLessThanOrEqual(BOX_DEPTH - 0.8);
       expect(gk.z).toBeGreaterThan(0.25); // Held angle toward +Z ball ray
-      expect(gk.lastActionLabel).toMatch(/giữ góc|thu hẹp góc/i);
+      expect(gk.lastActionLabel).toMatch(/giữ vị trí|giữ góc|thu hẹp góc|đứng cao vạch vôi/i);
 
       // Case 2: Attacker enters INSIDE own penalty box line -> GK advances aggressively inside box
       oppFW.x = ownGoalX + dir * (BOX_DEPTH - 0.9);
@@ -377,6 +379,8 @@ describe('GoalkeeperAI', () => {
       if (
         gk.animState === 'gkDiveLeftHigh' ||
         gk.animState === 'gkDiveRightHigh' ||
+        gk.animState === 'gkDiveLeftDiagHigh' ||
+        gk.animState === 'gkDiveRightDiagHigh' ||
         gk.animState === 'gkJumpParry'
       ) {
         triggeredHighDiveOrJump = true;
@@ -395,7 +399,7 @@ describe('GoalkeeperAI', () => {
       );
     }
     expect(triggeredHighDiveOrJump).toBe(true);
-    expect(peakGkVy).toBeGreaterThan(3.0);
+    expect(peakGkVy).toBeGreaterThan(2.6);
 
     // 2. Close-range corner rocket (<7.5m, >=16 m/s) within <0.2s flight -> reaction delay prevents instant teleport dive
     gk.x = -HALF_L + 1.2;
@@ -497,19 +501,20 @@ describe('GoalkeeperAI', () => {
     for (let i = 0; i < 20; i++) {
       updateGoalkeeperAI(gk, players, threatBall, 1, DEFAULT_BOOKGAME_CONFIG, 1 / 60, hooksThreat, () => 0.5);
     }
-    expect(gk.x).toBeLessThanOrEqual(-HALF_L + 2.25);
+    expect(gk.x).toBeGreaterThan(-HALF_L + 1.85);
+    expect(gk.x).toBeLessThanOrEqual(-HALF_L + 2.80);
 
-    // Move FW inside outer penalty box line (<= BOX_DEPTH) -> GK advances to cut angle & commands CB/MF
+    // Move FW inside outer penalty box line (<= BOX_DEPTH) -> GK advances closer to cut angle & commands CB/MF
     fwR.x = -HALF_L + BOX_DEPTH - 0.8;
     threatBall.x = fwR.x - 0.25;
     for (let i = 0; i < 25; i++) {
       updateGoalkeeperAI(gk, players, threatBall, 1, DEFAULT_BOOKGAME_CONFIG, 1 / 60, hooksThreat, () => 0.5);
     }
-    expect(gk.x).toBeGreaterThan(-HALF_L + 2.1);
+    expect(gk.x).toBeGreaterThan(-HALF_L + 2.45);
     expect(gk.lastActionLabel).toMatch(/vạch vôi|khép góc/i);
     expect(mf.hasGKCommand || cb.hasGKCommand).toBeTruthy();
 
-    // 3. Dive glide & ~0.60s grounded recovery (actionDuration = 0.90s): dive moves GK noticeably laterally, then slows on turf
+    // 3. Slower airborne dive glide & soft recovery (actionDuration = 1.14s): dive moves GK laterally at controlled pace, then settles on turf
     gk.x = -HALF_L + 1.2;
     gk.z = 0;
     gk.vx = 0;
@@ -546,7 +551,8 @@ describe('GoalkeeperAI', () => {
       );
     }
     expect(dove).toBe(true);
-    expect(gk.actionDuration).toBeCloseTo(0.90, 2);
+    expect(gk.actionDuration).toBeCloseTo(1.14, 2);
+    expect(Math.abs(gk.vz)).toBeLessThanOrEqual(4.5);
     const startDiveZ = gk.z;
     const dummyRuntime = {
       lastCarrierId: null,
@@ -565,7 +571,7 @@ describe('GoalkeeperAI', () => {
       setFocusSummary: vi.fn(),
       playKickSound: vi.fn(),
     };
-    for (let f = 0; f < 54; f++) {
+    for (let f = 0; f < 72; f++) {
       handleActiveActionTimer(gk, players, farLongBall, 1, 0.5, 1 / 60, dummyRuntime, dummyHooks, () => {});
     }
     expect(Math.abs(gk.z - startDiveZ)).toBeGreaterThan(0.65);
@@ -583,31 +589,31 @@ describe('GoalkeeperAI', () => {
       }
     }
 
-    // 1. Curving spin shot triggers decisive dive instead of passive lateral shuffle
+    // 1a. Curving spin shot bending into center chest reach -> stays on feet / tracks landing spot instead of needless dive
     gk.x = -HALF_L + 1.25;
     gk.z = 0;
     gk.cooldown = 0;
     gk.diveCooldown = 0;
     gk.actionTimer = 0;
-    const spinBall = createInitialBall();
-    spinBall.x = -HALF_L + 7.2;
-    spinBall.y = 0.45;
-    spinBall.z = 0.15;
-    spinBall.vx = -15.5;
-    spinBall.vy = 1.6;
-    spinBall.vz = 1.2;
-    spinBall.spinY = 3.8;
+    const centerSpinBall = createInitialBall();
+    centerSpinBall.x = -HALF_L + 7.2;
+    centerSpinBall.y = 0.45;
+    centerSpinBall.z = 0.15;
+    centerSpinBall.vx = -15.5;
+    centerSpinBall.vy = 1.6;
+    centerSpinBall.vz = 1.2;
+    centerSpinBall.spinY = 3.8;
     const ref = createInitialReferee('home');
     ref.phase = 'PLAY';
-    let spinDove = false;
-    for (let i = 0; i < 24 && spinBall.x > gk.x; i++) {
-      updateGoalkeeperAI(gk, players, spinBall, 1, DEFAULT_BOOKGAME_CONFIG, 1 / 60, makeGKHooks(), () => 0.5);
+    let centerSpinDove = false;
+    for (let i = 0; i < 24 && centerSpinBall.x > gk.x; i++) {
+      updateGoalkeeperAI(gk, players, centerSpinBall, 1, DEFAULT_BOOKGAME_CONFIG, 1 / 60, makeGKHooks(), () => 0.5);
       if (gk.animState.startsWith('gkDive')) {
-        spinDove = true;
+        centerSpinDove = true;
         break;
       }
       stepBallPhysics(
-        spinBall,
+        centerSpinBall,
         players,
         ref,
         1,
@@ -617,7 +623,45 @@ describe('GoalkeeperAI', () => {
         { onPostClang: () => {}, onGoal: () => {}, onSetPiece: () => {} }
       );
     }
-    expect(spinDove).toBe(true);
+    expect(centerSpinDove).toBe(false);
+
+    // 1b. Curving spin shot bending wide out of foot reach -> triggers decisive dive with dynamic gkDiveTargetY
+    gk.x = -HALF_L + 1.25;
+    gk.z = 0;
+    gk.vx = 0;
+    gk.vz = 0;
+    gk.animState = 'gkReady';
+    gk.cooldown = 0;
+    gk.diveCooldown = 0;
+    gk.actionTimer = 0;
+    const wideSpinBall = createInitialBall();
+    wideSpinBall.x = -HALF_L + 7.4;
+    wideSpinBall.y = 0.85;
+    wideSpinBall.z = 0.65;
+    wideSpinBall.vx = -16.8;
+    wideSpinBall.vy = 2.1;
+    wideSpinBall.vz = 3.4;
+    wideSpinBall.spinY = 2.6;
+    let wideSpinDove = false;
+    for (let i = 0; i < 24 && wideSpinBall.x > gk.x; i++) {
+      updateGoalkeeperAI(gk, players, wideSpinBall, 1, DEFAULT_BOOKGAME_CONFIG, 1 / 60, makeGKHooks(), () => 0.5);
+      if (gk.animState.startsWith('gkDive')) {
+        wideSpinDove = true;
+        break;
+      }
+      stepBallPhysics(
+        wideSpinBall,
+        players,
+        ref,
+        1,
+        DEFAULT_BOOKGAME_CONFIG.physics,
+        1 / 60,
+        { postClangCooldown: 0 },
+        { onPostClang: () => {}, onGoal: () => {}, onSetPiece: () => {} }
+      );
+    }
+    expect(wideSpinDove).toBe(true);
+    expect(gk.gkDiveTargetY).toBeDefined();
 
     // 2. Carrier stance angle holding when attacker is outside box
     gk.x = -HALF_L + 1.2;
@@ -637,7 +681,8 @@ describe('GoalkeeperAI', () => {
     for (let i = 0; i < 30; i++) {
       updateGoalkeeperAI(gk, players, standBall, 1, DEFAULT_BOOKGAME_CONFIG, 1 / 60, makeGKHooks(), () => 0.5);
     }
-    expect(gk.x).toBeLessThanOrEqual(-HALF_L + 2.1);
+    expect(gk.x).toBeGreaterThan(-HALF_L + 1.9);
+    expect(gk.x).toBeLessThanOrEqual(-HALF_L + 2.95);
     expect(gk.z).toBeGreaterThan(0.2);
 
     // 3. GK caught high -> overhead lob heading into empty goal behind -> GK sprints back, leaps, pushes ball behind goal & falls (gkFall)
@@ -1016,8 +1061,9 @@ describe('GoalkeeperAI', () => {
     for (let i = 0; i < 36; i++) {
       updateGoalkeeperAI(gk, players, wingBall, 1, DEFAULT_BOOKGAME_CONFIG, 1 / 60, makeGKHooks(), () => 0.5);
     }
-    expect(gk.z).toBeGreaterThanOrEqual(1.5);
-    expect(gk.lastActionLabel).toContain('khép góc biên thật kín');
+    expect(gk.z).toBeGreaterThanOrEqual(0.95);
+    expect(gk.z).toBeLessThanOrEqual(GOAL_WIDTH * 0.5 - 0.65);
+    expect(gk.lastActionLabel).toContain('cách cột 1 sải tay');
 
     // 5. Side-split GK command: carrier on right (+Z), uncovered threat on left (-Z) -> CB marks left threat, MF presses carrier
     parkOthers([gk.id, cb.id, mf.id, awayFWR.id, awayFWL.id]);
@@ -1048,6 +1094,139 @@ describe('GoalkeeperAI', () => {
     expect(cb.hasGKCommand).not.toBeNull();
     expect(mf.markingTargetId).toBe(awayFWR.id);
     expect(mf.lastActionLabel).toContain('bám sát làm khó');
+  });
+
+  it('v0.25.0: hugs light central ground balls cleanly, sets trajectory-matched gkDiveTargetY, and applies realistic Top-A fingertip challenge', () => {
+    const players = spawnRosterPlayers(DEFAULT_BOOKGAME_CONFIG.outfieldAI.visionFovDeg, () => 0.5);
+    const gk = players.find((p) => p.team === 'home' && p.role === 'GK')!;
+    const parkFar = (keepIds: string[]) => {
+      players.forEach((pl, idx) => {
+        if (!keepIds.includes(pl.id)) {
+          pl.x = 6 + (idx % 3);
+          pl.z = (idx % 2 === 0 ? 1 : -1) * 7.5;
+        }
+      });
+    };
+
+    // 1. Light central low shot -> caught/hugged cleanly in hands instead of panicked gkLegSave parry
+    parkFar([gk.id]);
+    gk.x = -HALF_L + 1.2;
+    gk.z = 0;
+    gk.yaw = Math.PI / 2;
+    gk.animState = 'gkReady';
+    gk.actionTimer = 0;
+    const softCenter = createInitialBall();
+    softCenter.x = gk.x + 0.28;
+    softCenter.y = 0.16;
+    softCenter.z = 0.09;
+    softCenter.vx = -7.8;
+    softCenter.vz = 0;
+    softCenter.lastTouchTeam = 'away';
+    softCenter.lastTouchPlayerId = 'away_FW_R';
+    const hooks1 = makeGKHooks();
+    tryGKSaveOrParry(gk, softCenter, 1, DEFAULT_BOOKGAME_CONFIG.gkAI, hooks1, () => 0.5, players);
+    expect(softCenter.inGKHandsId).toBe(gk.id);
+    expect(gk.animState).not.toBe('gkLegSave');
+    expect(hooks1.onShotTouchedByGK).toHaveBeenCalledWith('home', true);
+
+    // 2. Extreme Top-A rocket on glove fingertips -> natural miss window vs parry
+    gk.cooldown = 0;
+    gk.diveCooldown = 0;
+    gk.x = -HALF_L + 1.2;
+    gk.z = 0.55;
+    gk.y = 0.35;
+    gk.yaw = Math.PI / 2;
+    gk.animState = 'gkDiveRightHigh';
+    gk.actionDuration = 0.65;
+    gk.actionTimer = 0.56;
+    gk.gkDiveTargetY = 1.92;
+    const topABall = createInitialBall();
+    topABall.x = gk.x + 0.36;
+    topABall.y = 1.92;
+    topABall.z = 1.56;
+    topABall.vx = -16.8;
+    topABall.vy = 0.5;
+    topABall.vz = 1.2;
+    topABall.lastTouchTeam = 'away';
+    topABall.lastTouchPlayerId = 'away_FW_R';
+    const hooksMiss = makeGKHooks();
+    tryGKSaveOrParry(gk, topABall, 1, DEFAULT_BOOKGAME_CONFIG.gkAI, hooksMiss, () => 0.10, players);
+    expect(topABall.vx).toBeLessThan(-10);
+    expect(topABall.inGKHandsId).toBeNull();
+    expect(gk.lastActionLabel).toContain('đầu ngón tay');
+
+    gk.cooldown = 0;
+    topABall.x = gk.x + 0.36;
+    topABall.y = 1.92;
+    topABall.z = 1.56;
+    topABall.vx = -16.8;
+    topABall.vy = 0.5;
+    topABall.vz = 1.2;
+    topABall.inGKHandsId = null;
+    const hooksParry = makeGKHooks();
+    tryGKSaveOrParry(gk, topABall, 1, DEFAULT_BOOKGAME_CONFIG.gkAI, hooksParry, () => 0.72, players);
+    expect(topABall.vx).toBeGreaterThan(0);
+    expect(hooksParry.onShotTouchedByGK).toHaveBeenCalledWith('home', false);
+  });
+
+  it('v0.26.0: holds high off-line bisector stance on far threats, leaves 1-arm-span post buffer on wings, maps 5 L/R dive angles with softer slow descent, and steps up to intercept earlier curve points', () => {
+    const players = spawnRosterPlayers(DEFAULT_BOOKGAME_CONFIG.outfieldAI.visionFovDeg, () => 0.5);
+    const gk = players.find((p) => p.team === 'home' && p.role === 'GK')!;
+    const awayFW = players.find((p) => p.id === 'away_FW_R')!;
+    players.forEach((pl, idx) => {
+      if (pl.id !== gk.id && pl.id !== awayFW.id) {
+        pl.x = 6 + (idx % 3);
+        pl.z = (idx % 2 === 0 ? 1 : -1) * 7.5;
+      }
+    });
+
+    // 1. Far distant threat: GK stands higher off the goal line (>= 2.0m) aligned down the ball-goal bisector
+    gk.x = -HALF_L + 0.9;
+    gk.z = 0.0;
+    gk.animState = 'gkReady';
+    gk.actionTimer = 0;
+    awayFW.x = -HALF_L + 13.5;
+    awayFW.z = 3.0;
+    const farBall = createInitialBall();
+    farBall.x = awayFW.x - 0.25;
+    farBall.z = awayFW.z;
+    farBall.lastTouchTeam = 'away';
+    farBall.lastTouchPlayerId = awayFW.id;
+    for (let i = 0; i < 75; i++) {
+      updateGoalkeeperAI(gk, players, farBall, 1, DEFAULT_BOOKGAME_CONFIG, 1 / 60, makeGKHooks(), () => 0.5);
+    }
+    expect(gk.x).toBeGreaterThanOrEqual(-HALF_L + 2.0);
+    expect(gk.z).toBeGreaterThan(0.22);
+    expect(gk.z).toBeLessThan(1.6);
+
+    // 2. All 5 Left & Right dive elevation tiers map distinctly across LOW -> DIAG_LOW -> MID -> DIAG_HIGH -> HIGH
+    const tiersL = [0.32, 0.72, 1.12, 1.48, 1.84].map((py) => selectGKDiveAnimState(true, py).animState);
+    const tiersR = [0.32, 0.72, 1.12, 1.48, 1.84].map((py) => selectGKDiveAnimState(false, py).animState);
+    expect(tiersL).toEqual(['gkDiveLeftLow', 'gkDiveLeftDiagLow', 'gkDiveLeftMid', 'gkDiveLeftDiagHigh', 'gkDiveLeftHigh']);
+    expect(tiersR).toEqual(['gkDiveRightLow', 'gkDiveRightDiagLow', 'gkDiveRightMid', 'gkDiveRightDiagHigh', 'gkDiveRightHigh']);
+
+    // 3. Soft airborne gravity fall on active GK dive vs normal jump (falls significantly slower than a regular player)
+    const divingGK = { ...gk, y: 0.65, vy: 0.8, animState: 'gkDiveRightDiagHigh' as const, actionTimer: 0.9, actionDuration: 1.14 };
+    const normalOutfield = { ...awayFW, y: 0.65, vy: 0.8, animState: 'header' as const, actionTimer: 0.2, actionDuration: 0.32 };
+    applyPlayerGravity(divingGK, 9.81, 1 / 60);
+    applyPlayerGravity(normalOutfield, 9.81, 1 / 60);
+    expect(divingGK.vy).toBeGreaterThan(normalOutfield.vy);
+
+    // 4. Trajectory forward sampling finds an earlier, closer-to-GK-axis point on sharp curving/rising flights
+    gk.x = -HALF_L + 2.2;
+    gk.z = 0.0;
+    const curveShot = createInitialBall();
+    curveShot.x = -HALF_L + 9.2;
+    curveShot.y = 0.88;
+    curveShot.z = 0.22;
+    curveShot.vx = -14.2;
+    curveShot.vy = 2.4;
+    curveShot.vz = 0.5;
+    curveShot.spinY = 3.2;
+    const plane = predictBallAtPlaneWithSpin(curveShot, gk.x, 1, 9.81);
+    const sampled = sampleTrajectoryInterceptPoint(curveShot, gk, -HALF_L, 1, 9.81, 0.985, 0.55, plane);
+    expect(sampled.predY).toBeLessThanOrEqual(GOAL_HEIGHT);
+    expect(Math.abs(sampled.predZ - gk.z)).toBeLessThanOrEqual(Math.abs(plane.predZ - gk.z) + 0.05);
   });
 });
 

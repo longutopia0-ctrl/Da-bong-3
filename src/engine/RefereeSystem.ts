@@ -146,9 +146,10 @@ export function pickSetPieceTakerAndWall(
       eligibleOutfield.find((p) => p.role === 'FW_R') ||
       eligibleOutfield[0];
   } else if (phase === 'CORNER') {
-    taker =
-      eligibleOutfield.find((p) => p.role === 'MF') ||
-      eligibleOutfield[0];
+    const cornerPool = eligibleOutfield.filter((p) => p.role !== 'CB');
+    const pool = cornerPool.length > 0 ? cornerPool : eligibleOutfield;
+    pool.sort((a, c) => dist2D(a.x, a.z, x, z) - dist2D(c.x, c.z, x, z));
+    taker = pool[0];
   } else {
     const candidates = eligibleOutfield.slice();
     candidates.sort((a, c) => dist2D(a.x, a.z, x, z) - dist2D(c.x, c.z, x, z));
@@ -303,10 +304,10 @@ export function positionPlayersForSetPiece(
         if (dist2D(p.x, p.z, tx, tz) < 0.82) takerReady = true;
       } else if (referee.phase === 'CORNER') {
         const cornerSide = Math.sign(sp.z || 1);
-        tx = clamp(sp.x - atkDir * 0.22, -HALF_L - 0.2, HALF_L + 0.2);
-        tz = clamp(sp.z + cornerSide * 0.22, -HALF_W - 0.2, HALF_W + 0.2);
+        tx = clamp(sp.x - atkDir * 0.35, -HALF_L - 0.18, HALF_L + 0.18);
+        tz = clamp(sp.z + cornerSide * 0.18, -HALF_W - 0.18, HALF_W + 0.18);
         p.targetYaw = Math.atan2(oppGoalX - atkDir * 3.5 - p.x, 0 - p.z);
-        if (dist2D(p.x, p.z, tx, tz) < 0.82) takerReady = true;
+        if (dist2D(p.x, p.z, tx, tz) < 0.78) takerReady = true;
       } else {
         tx = sp.x - atkDir * 0.75;
         tz = sp.z;
@@ -332,11 +333,20 @@ export function positionPlayersForSetPiece(
       p.targetYaw = Math.atan2(sp.x - p.x, sp.z - p.z);
     } else if (referee.phase === 'CORNER' && p.team === referee.setPieceTeam && p.role !== 'GK') {
       const cornerSideSign = sp.z >= 0 ? 1 : -1;
+      const nonTakerAttackers = players.filter(
+        (m) =>
+          m.team === referee.setPieceTeam &&
+          m.role !== 'GK' &&
+          m.role !== 'CB' &&
+          m.id !== taker?.id &&
+          !m.isEjected
+      );
+      const farPostId = nonTakerAttackers.find((m) => m.role === 'FW_L')?.id ?? nonTakerAttackers[0]?.id;
       if (p.role === 'CB') {
         // Near-post / central header target inside box
         tx = oppGoalX - atkDir * 3.85;
         tz = cornerSideSign * 0.85;
-      } else if (p.role === 'FW_L') {
+      } else if (p.id === farPostId) {
         // Far-post (cột hai) attacking target
         tx = oppGoalX - atkDir * 3.5;
         tz = -cornerSideSign * 2.25;
@@ -420,12 +430,13 @@ export function positionPlayersForSetPiece(
     }
 
     if (d > 0.25) {
-      const speed = Math.min(5.6, d * 2.8);
+      const maxSpd = taker && p.id === taker.id ? 6.4 : 5.6;
+      const speed = Math.min(maxSpd, d * 3.0);
       p.vx = ((tx - p.x) / d) * speed;
       p.vz = ((tz - p.z) / d) * speed;
       p.x += p.vx * dt;
       p.z += p.vz * dt;
-      p.animState = 'run';
+      p.animState = maxSpd > 5.8 && d > 2.2 ? 'sprint' : 'run';
     } else {
       p.vx = 0;
       p.vz = 0;

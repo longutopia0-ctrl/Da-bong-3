@@ -1420,7 +1420,7 @@ export const BookGameModal: React.FC<BookGameModalProps> = ({
                     />
                     <SliderRow
                       label="Thời lượng trận đấu (2 hiệp)"
-                      hint={`Mỗi hiệp ${Math.round((config.referee.matchDurationSec / 120) * 10) / 10} phút thực tế (mặc định 600s = 10 phút).`}
+                      hint={`Mỗi hiệp ${Math.round((config.referee.matchDurationSec / 120) * 10) / 10} phút thực tế (mặc định 360s = 6 phút).`}
                       value={config.referee.matchDurationSec}
                       min={120}
                       max={1200}

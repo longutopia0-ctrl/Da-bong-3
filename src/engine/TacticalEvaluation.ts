@@ -55,6 +55,7 @@ export interface ShotChanceEval {
 export interface PassArrivalEval {
   catchSuccessProb: number;
   frontBlockerClose: boolean;
+  frontMarkedBeforeLine: boolean;
   incomingSideMarked: boolean;
   incomingSideMargin: number;
   minInterceptMargin: number;
@@ -64,6 +65,14 @@ export interface PassArrivalEval {
   flightTime: number;
   aimSpace: number;
   effAimSpace: number;
+  closingEnemyCount: number;
+}
+
+export interface PassSafetyContextEval {
+  passSafetyProb: number;
+  outletScore: number;
+  boundaryTrapped: boolean;
+  counterExposure: number;
 }
 
 export interface PassTargetEval {
@@ -83,7 +92,9 @@ export interface PassTargetEval {
   mateSpace: number;
   forwardGain: number;
   catchSuccessProb?: number;
+  passSafetyProb?: number;
   incomingSideMarked?: boolean;
+  frontMarkedBeforeLine?: boolean;
 }
 
 export interface ShotStyleScoreResult {
@@ -219,6 +230,7 @@ export function computeTeamBlockContext(
   const dir = getTeamDir(team, half);
   const poss = getTeamPossessionState(players, ball);
   const teamHasBall = team === 'home' ? poss.homeHasBall : poss.awayHasBall;
+  const mfCap = computeMFRecoveryCeiling(team, players, ball, half);
 
   const ballProg = ball.x * dir;
   const shiftZ = clamp(ball.z * (teamHasBall ? 0.24 : 0.34), -4.2, 4.2);
@@ -227,17 +239,18 @@ export function computeTeamBlockContext(
   let mfLineX: number;
   let fwLineX: number;
 
+  const mfMinFromOppGoal = Math.max(8.5, HALF_L - mfCap.maxSupportProg);
   if (teamHasBall) {
     cbLineX = clampFromOwn(dir, (ballProg - 8.2) * dir, 4.5, 19.2);
-    // MF shuttles 1-2 beats up into opponent half (+2..+9.5) to support attack triangles while holding counter-screen
-    const mfProgTarget = Math.max(cbLineX * dir + 6.4, ballProg - 0.6);
-    mfLineX = clampFromOwn(dir, mfProgTarget * dir, 9.5, 8.5);
+    // MF supports attack triangles dynamically bounded by sprint recovery time back to unmarked opposing FW
+    const mfProgTarget = Math.max(cbLineX * dir + 5.8, ballProg - 1.2);
+    mfLineX = clampFromOwn(dir, mfProgTarget * dir, 9.5, mfMinFromOppGoal);
     const fwProgTarget = clamp(mfLineX * dir + 6.4, 1.2, HALF_L - 2.4);
     fwLineX = clamp(fwProgTarget * dir, -HALF_L + 2.4, HALF_L - 2.4);
   } else {
     cbLineX = clampFromOwn(dir, (ballProg - 5.2) * dir, 2.2, 13.5);
     const mfProgTarget = cbLineX * dir + 6.2;
-    mfLineX = clampFromOwn(dir, mfProgTarget * dir, 4.8, 12.5);
+    mfLineX = clampFromOwn(dir, mfProgTarget * dir, 4.8, Math.max(12.5, mfMinFromOppGoal));
     const fwProgTarget = clamp(mfLineX * dir + 6.8, 1.2, HALF_L - 2.8);
     fwLineX = clamp(fwProgTarget * dir, -HALF_L + 2.8, HALF_L - 2.8);
   }
@@ -351,11 +364,13 @@ export function evaluatePassArrivalAndIntercept(
   let aimSpace = 9.0;
   let effAimSpace = 9.0;
   let frontBlockerClose = false;
+  let frontMarkedBeforeLine = false;
   let incomingSideMarked = false;
   let incomingSideMargin = 3.0;
   let minInterceptMargin = 9.0;
   let landingRaceMarginSec = 3.0;
   let enemyWinsLandingRace = false;
+  let closingEnemyCount = 0;
 
   for (const e of enemies) {
     if (e.isEjected) continue;
@@ -369,6 +384,7 @@ export function evaluatePassArrivalAndIntercept(
         if (gkMargin < 0.08) {
           enemyWinsLandingRace = true;
           incomingSideMarked = true;
+          frontMarkedBeforeLine = true;
           incomingSideMargin = Math.min(incomingSideMargin, gkMargin - 0.18);
         }
       }
@@ -380,6 +396,9 @@ export function evaluatePassArrivalAndIntercept(
     const effSpace = ed - Math.max(0, closingToAim) * Math.min(0.45, flightTime * 0.42);
     aimSpace = Math.min(aimSpace, ed);
     effAimSpace = Math.min(effAimSpace, effSpace);
+    if (ed < 3.6 && effSpace < 3.15) {
+      closingEnemyCount += 1;
+    }
 
     const tPred = Math.min(0.42, flightTime * 0.50);
     const exPred = e.x + e.vx * tPred;
@@ -413,6 +432,11 @@ export function evaluatePassArrivalAndIntercept(
       }
     }
 
+    const inFrontOfReceiverLine =
+      (incomingDot > 0.22 || incomingPredDot > 0.24) &&
+      ((seg.t >= 0.50 && seg.t <= 1.02 && corridorDist < 1.22) || (ed < 2.05 && corridorDist < 1.15)) &&
+      (!loft || seg.t >= 0.65 || ballYAtSeg <= headClearHeight);
+
     const inArrivalSector =
       (incomingDot > 0.28 || incomingPredDot > 0.30) &&
       (ed < 2.90 || edPred < 2.60) &&
@@ -426,7 +450,11 @@ export function evaluatePassArrivalAndIntercept(
       (seg.t >= 0.72 || ballYAtSeg <= headClearHeight) &&
       corridorDist < 1.46;
 
-    if (inGroundDropCone || inLoftDropCone || inArrivalSector) {
+    if (inFrontOfReceiverLine) {
+      frontMarkedBeforeLine = true;
+    }
+
+    if (inGroundDropCone || inLoftDropCone || inArrivalSector || inFrontOfReceiverLine) {
       incomingSideMarked = true;
       const distPenalty = Math.max(0, 2.55 - Math.min(ed, edPred)) * 0.22;
       const clearanceMargin = corridorDist - (loft ? 1.05 : 0.94) - distPenalty;
@@ -458,6 +486,7 @@ export function evaluatePassArrivalAndIntercept(
   const incomingMult = incomingSideMarked
     ? clamp(0.34 + incomingSideMargin * 0.38, 0.08, 0.60)
     : clamp(0.90 + incomingSideMargin * 0.12, 0.68, 1.0);
+  const frontLinePenalty = frontMarkedBeforeLine ? 0.82 : 1.0;
   const mateLateMult =
     mateArrivalTime > flightTime + 0.30
       ? clamp(1 - (mateArrivalTime - flightTime - 0.30) * 0.65, 0.35, 1.0)
@@ -466,7 +495,7 @@ export function evaluatePassArrivalAndIntercept(
   const bottleneck = Math.min(pathSurvival, raceSurvival, spaceSurvival);
   const avgFactor = (pathSurvival + raceSurvival + spaceSurvival) / 3;
   const catchSuccessProb = clamp(
-    (bottleneck * 0.62 + avgFactor * 0.38) * incomingMult * mateLateMult,
+    (bottleneck * 0.62 + avgFactor * 0.38) * incomingMult * frontLinePenalty * mateLateMult,
     0.02,
     0.97
   );
@@ -474,6 +503,7 @@ export function evaluatePassArrivalAndIntercept(
   return {
     catchSuccessProb,
     frontBlockerClose,
+    frontMarkedBeforeLine,
     incomingSideMarked,
     incomingSideMargin,
     minInterceptMargin,
@@ -483,6 +513,95 @@ export function evaluatePassArrivalAndIntercept(
     flightTime,
     aimSpace,
     effAimSpace,
+    closingEnemyCount,
+  };
+}
+
+export function evaluatePassSafetyAndContext(
+  passer: PlayerEntity,
+  receiver: PlayerEntity,
+  allPlayers: readonly PlayerEntity[],
+  half: 1 | 2,
+  aimX: number,
+  aimZ: number,
+  arrival: PassArrivalEval,
+  nearestPasserEnemyDist: number
+): PassSafetyContextEval {
+  const dir = getTeamDir(passer.team, half);
+  const ownGoalX = -dir * HALF_L;
+  const enemies = allPlayers.filter((e) => e.team !== passer.team && !e.isEjected);
+  const mates = allPlayers.filter((m) => m.team === passer.team && m.id !== receiver.id && !m.isEjected);
+
+  const passerProg = (passer.x * dir) / HALF_L;
+  const aimProg = (aimX * dir) / HALF_L;
+  const isOwnThird = aimProg < -0.25 || passerProg < -0.25;
+  const passerOnSideline = Math.abs(passer.z) > HALF_W - 2.2;
+
+  // 1. Post-reception space & multi-enemy trap pressure
+  const spaceSafety = clamp((arrival.effAimSpace - 0.95) / 2.65, 0.05, 0.98);
+  const crowdTrapPenalty = arrival.closingEnemyCount >= 2 ? clamp((arrival.closingEnemyCount - 1) * 0.22, 0, 0.42) : 0;
+
+  // 2. Boundary / touchline squeeze risk
+  const nearSideline = Math.abs(aimZ) > HALF_W - 1.9;
+  const nearEndline = Math.abs(aimX) > HALF_L - 2.0;
+  const innerPress = enemies.some(
+    (e) =>
+      e.role !== 'GK' &&
+      dist2D(e.x, e.z, aimX, aimZ) < 3.3 &&
+      Math.abs(e.z) <= Math.abs(aimZ) + 0.35
+  );
+  const boundaryTrapped = Boolean((nearSideline || nearEndline) && (innerPress || arrival.effAimSpace < 2.2));
+  const boundaryPenalty = boundaryTrapped ? 0.24 : nearSideline && arrival.effAimSpace < 2.6 ? 0.12 : 0;
+
+  // 3. Onward outlet options for receiver across all 10 players on pitch
+  let bestOutlet = 0;
+  for (const third of mates) {
+    if (third.id === passer.id && passerOnSideline) continue;
+    const dOut = dist2D(aimX, aimZ, third.x, third.z);
+    if (dOut < 2.4 || dOut > 22.0) continue;
+    const outLane = evaluatePassLane(aimX, aimZ, third.x, third.z, enemies);
+    const outSpace = minDistToPlayers(third.x, third.z, enemies, true);
+    const outScore = outLane * 0.65 + clamp(outSpace / 4.0, 0, 1) * 0.35;
+    bestOutlet = Math.max(bestOutlet, outScore);
+  }
+  const outletScore = clamp(bestOutlet, 0, 1);
+
+  // 4. Turnover / counter-attack exposure across all 10 players
+  const friendlyCoverBehind = mates.filter(
+    (m) => (m.x - aimX) * dir < 0.8 && dist2D(m.x, m.z, ownGoalX, 0) < dist2D(aimX, aimZ, ownGoalX, 0) + 1.5
+  ).length;
+  const enemyAttackersAhead = enemies.filter(
+    (e) => e.role !== 'GK' && (e.x - aimX) * dir < 1.2 && dist2D(e.x, e.z, ownGoalX, 0) < 18.0
+  ).length;
+  let counterExposure = 0;
+  if (friendlyCoverBehind === 0 && enemyAttackersAhead > 0 && receiver.role !== 'GK') {
+    counterExposure += 0.24;
+  } else if (friendlyCoverBehind <= 1 && enemyAttackersAhead >= 2) {
+    counterExposure += 0.14;
+  }
+  if (isOwnThird && Math.abs(aimZ) < 2.2 && arrival.effAimSpace < 2.45) {
+    counterExposure += 0.18;
+  }
+  if (passerOnSideline && nearestPasserEnemyDist < 2.5 && arrival.frontMarkedBeforeLine) {
+    counterExposure += 0.22;
+  }
+  if (receiver.role === 'GK' && arrival.aimSpace >= 3.2) {
+    counterExposure = Math.max(0, counterExposure - 0.12);
+  }
+
+  const rawSafety =
+    spaceSafety * 0.56 +
+    outletScore * 0.32 +
+    (receiver.role === 'GK' ? 0.12 : 0.08) -
+    crowdTrapPenalty -
+    boundaryPenalty -
+    counterExposure;
+
+  return {
+    passSafetyProb: clamp(rawSafety, 0.04, 0.98),
+    outletScore,
+    boundaryTrapped,
+    counterExposure: clamp(counterExposure, 0, 0.65),
   };
 }
 
@@ -1625,6 +1744,7 @@ export function findBestPassTarget(
       passDist: number;
       forwardGain: number;
       arrival: PassArrivalEval;
+      safety: PassSafetyContextEval;
       note: ReturnType<LearningNotesStore['getPassNote']>;
       cardScore: number;
       label: string;
@@ -1770,9 +1890,10 @@ export function findBestPassTarget(
         cIsThrough
       );
 
-      // Strict reception & interception feasibility gate (applies symmetrically to both teams)
+      // Strict reception & front-of-line marking gate (applies symmetrically to both teams)
       if (!cLoft) {
         if (cArrival.frontBlockerClose) continue;
+        if (cArrival.frontMarkedBeforeLine && cArrival.incomingSideMargin < 0.14) continue;
         if (cArrival.minInterceptMargin < 0.02) continue;
         if (cArrival.incomingSideMarked && cArrival.incomingSideMargin < 0.10) continue;
         if (cArrival.catchSuccessProb < 0.42) continue;
@@ -1783,7 +1904,8 @@ export function findBestPassTarget(
         if (style === 'BACK_SHIELD_PASS' && (cLane < 0.56 || cArrival.aimSpace < 1.65)) continue;
         if (style === 'SQUARE_CROSS' && (cLane < 0.48 || cArrival.aimSpace < 1.05)) continue;
       } else {
-        // Anti-blind-loft guard: NEVER loft onto a marked receiver or when enemy wins landing race or blocks descent
+        // Anti-blind-loft guard: NEVER loft onto a front-marked receiver or when enemy wins landing race
+        if (cArrival.frontMarkedBeforeLine && (!cIsThrough || cArrival.landingRaceMarginSec < 0.16 || cArrival.effAimSpace < 2.2)) continue;
         if (cArrival.incomingSideMarked) continue;
         if (cArrival.enemyWinsLandingRace || cArrival.landingRaceMarginSec < 0.08) continue;
         if (cArrival.minInterceptMargin < 0.0) continue;
@@ -1791,14 +1913,30 @@ export function findBestPassTarget(
         if (cArrival.catchSuccessProb < 0.50) continue;
       }
 
+      const cSafety = evaluatePassSafetyAndContext(
+        p,
+        m,
+        players,
+        half,
+        cAimX,
+        cAimZ,
+        cArrival,
+        nearestEnemyDist
+      );
+
+      const carrierInOwnThird = p.x * dir < -2.2;
+      const carrierOnSideline = Math.abs(p.z) > HALF_W - 2.3;
+      const carrierPressed = nearestEnemyDist < 2.45;
+      const carrierInAttackThird = p.x * dir > 3.5;
+
       const cardSit = classifyPassSituation(cDist, cLane, nearestEnemyDist, cFwdGain);
       const cardNote = notes.getPassNote(cardSit.key) ?? basePassNote;
 
-      // Tactical fit given all players' pitch positions and config sliders
+      // Tactical fit given all 10 players' pitch positions, carrier position, and config sliders
       let situationFit = 0;
       if (style === 'SHORT_SAFE') {
         situationFit += directDist <= 8.5 ? 0.16 : 0.04;
-        if (nearestEnemyDist < 2.6) situationFit += 0.10;
+        if (carrierPressed || carrierOnSideline || carrierInOwnThird) situationFit += 0.12;
         if (isGiveAndGoReturn) {
           situationFit += 0.22;
           cLabel = 'Bật tường một-hai!';
@@ -1812,14 +1950,16 @@ export function findBestPassTarget(
       } else if (style === 'LONG_DIRECT') {
         situationFit += cDist >= 11.0 && cLane >= 0.68 ? 0.16 : 0.02;
         if (cLane < 0.72) situationFit -= (0.72 - cLane) * 0.65;
+        if (carrierInOwnThird && cSafety.passSafetyProb >= 0.62) situationFit += 0.06;
       } else if (style === 'THROUGH_GROUND') {
         const triggerBoost = clamp((config.outfieldAI.throughBallTrigger - 0.35) * 0.25, -0.05, 0.20);
         situationFit += 0.12 + triggerBoost + (behindCB ? 0.12 : 0) + (runnerAttackingPace ? 0.08 : 0);
+        if (carrierInAttackThird) situationFit += 0.06;
         if (cArrival.landingRaceMarginSec > 0.25) situationFit += 0.08;
       } else if (style === 'THROUGH_LOB') {
-        // Only favor THROUGH_LOB when ground corridor is genuinely obstructed or behind deep CB
         const groundObstructed =
           directGroundArrival.frontBlockerClose ||
+          directGroundArrival.frontMarkedBeforeLine ||
           directGroundArrival.minInterceptMargin < 0.22 ||
           directLane < 0.58;
         if (groundObstructed) {
@@ -1827,14 +1967,14 @@ export function findBestPassTarget(
         } else if (behindCB && cIsThrough && directLane < 0.70) {
           situationFit += 0.14;
         } else {
-          // Ground lane is already clean & faster — avoid unnecessary slow aerial float
           situationFit -= 0.24;
         }
       } else if (style === 'SQUARE_CROSS') {
         situationFit += 0.16 + config.outfieldAI.squareCrossBonus * 0.45 + mateShot * 0.22;
         if (isGiveAndGoReturn) cLabel = 'Bật tường một-hai!';
       } else if (style === 'BACK_SHIELD_PASS') {
-        situationFit += nearestEnemyDist < 2.25 ? 0.20 : 0.02;
+        situationFit += carrierPressed || carrierOnSideline ? 0.22 : 0.02;
+        if (carrierInOwnThird && cSafety.passSafetyProb >= 0.65) situationFit += 0.08;
       }
 
       // Empirical LearningNotesStore calibration (Bayesian styleStats win rate + active/avoid preference)
@@ -1887,10 +2027,21 @@ export function findBestPassTarget(
           : 0;
       const visionCardMult = 0.72 + 0.28 * cardVision;
 
+      // Combine TWO distinct probabilities: Reception Success (catchSuccessProb) + Retention Safety (passSafetyProb)
+      const safetyCardWeight =
+        (0.55 + config.outfieldAI.passLaneSafetyWeight * 0.42) *
+        (carrierInOwnThird || carrierOnSideline || carrierPressed ? 1.24 : 0.92);
+      const successCardWeight = carrierInAttackThird ? 1.48 : 1.32;
+      const trapSafetyPenalty = cSafety.boundaryTrapped ? 0.20 : 0;
+
       const cardScore =
-        (cArrival.catchSuccessProb * 1.45 * visionCardMult + situationFit + noteScoreAdj) -
+        (cArrival.catchSuccessProb * successCardWeight * visionCardMult +
+          cSafety.passSafetyProb * safetyCardWeight +
+          situationFit +
+          noteScoreAdj) -
         cbMfCorridorRisk -
-        receiverTimingPenalty;
+        receiverTimingPenalty -
+        trapSafetyPenalty;
       const scatter = cTier === 'LIGHT' ? 0.14 : cTier === 'MEDIUM' ? 0.34 : 0.92;
 
       if (!bestCard || cardScore > bestCard.cardScore) {
@@ -1908,6 +2059,7 @@ export function findBestPassTarget(
           passDist: cDist,
           forwardGain: cFwdGain,
           arrival: cArrival,
+          safety: cSafety,
           note: cardNote,
           cardScore,
           label: cLabel,
@@ -1938,9 +2090,17 @@ export function findBestPassTarget(
     const passExp = passNote ? passNote.points : 0;
     const scatter = bestCard.scatter * clamp(1 - passExp * 0.065, 0.35, 1.0);
 
+    const safetyWeightApprox =
+      (0.55 + config.outfieldAI.passLaneSafetyWeight * 0.42) *
+      (p.x * dir < -2.2 || Math.abs(p.z) > HALF_W - 2.3 || nearestEnemyDist < 2.45 ? 1.24 : 0.92);
+    const pureCardAdjust =
+      bestCard.cardScore -
+      bestCard.arrival.catchSuccessProb * (p.x * dir > 3.5 ? 1.48 : 1.32) * (0.72 + 0.28 * getVisionConfidence(p, effectiveAimX, effectiveAimZ)) -
+      bestCard.safety.passSafetyProb * safetyWeightApprox;
+
     const passNoteAdjCapped =
       bestCard.forwardGain < -0.06 && nearestEnemyDist >= 2.4
-        ? Math.min(bestCard.cardScore - bestCard.arrival.catchSuccessProb * 1.45, 0.14)
+        ? Math.min(pureCardAdjust, 0.14)
         : 0;
     const interceptPenalty =
       bestCard.arrival.minInterceptMargin < 0.7
@@ -1953,10 +2113,11 @@ export function findBestPassTarget(
 
     const tooClosePenalty = effectivePassDist < 3.8 && nearestEnemyDist > 2.1 ? -0.22 : 0;
     const distBonus = effectivePassDist >= 7.0 && effectivePassDist <= 16.5 ? 0.14 : 0;
-    const safetyPct =
-      (bestCard.arrival.catchSuccessProb * 0.95 +
-        effectiveLaneOpen * config.outfieldAI.passLaneSafetyWeight * 0.55 +
-        clamp(aimSpace / 4.2, 0, 1) * 0.35) *
+    const dualReliabilityScore =
+      (bestCard.arrival.catchSuccessProb * 0.85 +
+        bestCard.safety.passSafetyProb * (0.48 + config.outfieldAI.passLaneSafetyWeight * 0.34) +
+        effectiveLaneOpen * config.outfieldAI.passLaneSafetyWeight * 0.42 +
+        clamp(aimSpace / 4.2, 0, 1) * 0.25) *
       (0.45 + 0.55 * visionConf);
     const throughAssistBonus =
       effectiveIsThrough && effectiveAimX * dir > 3.5 && aimSpace >= 1.95
@@ -1976,10 +2137,10 @@ export function findBestPassTarget(
     const noteLiftContribution =
       bestCard.forwardGain < -0.06 && nearestEnemyDist >= 2.4
         ? passNoteAdjCapped
-        : (bestCard.cardScore - bestCard.arrival.catchSuccessProb * 1.45) * 0.72;
+        : pureCardAdjust * 0.60;
 
     const score =
-      safetyPct +
+      dualReliabilityScore +
       distBonus +
       tooClosePenalty +
       forwardTerm +
@@ -2010,7 +2171,9 @@ export function findBestPassTarget(
         mateSpace: aimSpace,
         forwardGain: bestCard.forwardGain,
         catchSuccessProb: bestCard.arrival.catchSuccessProb,
+        passSafetyProb: bestCard.safety.passSafetyProb,
         incomingSideMarked: bestCard.arrival.incomingSideMarked,
+        frontMarkedBeforeLine: bestCard.arrival.frontMarkedBeforeLine,
       };
     }
   }
@@ -2282,6 +2445,93 @@ export function rankDefensiveThreats(
     });
 }
 
+export interface MFRecoveryCeilingInfo {
+  cb: PlayerEntity | undefined;
+  cbMark: PlayerEntity | undefined;
+  remainingThreat: PlayerEntity | undefined;
+  threats: PlayerEntity[];
+  ownHalfOppsCount: number;
+  mfDangerInOwnHalf: boolean;
+  safeLeadOverFW: number;
+  maxSupportProg: number;
+  maxRecoveryRadius: number;
+}
+
+export function computeMFRecoveryCeiling(
+  team: TeamId,
+  players: readonly PlayerEntity[],
+  ball: BallEntity,
+  half: 1 | 2,
+  mfPlayer?: PlayerEntity
+): MFRecoveryCeilingInfo {
+  const dir = getTeamDir(team, half);
+  const ownGoalX = -dir * HALF_L;
+  const enemies = players.filter((e) => e.team !== team && e.role !== 'GK' && !e.isEjected);
+  const cb = players.find((m) => m.team === team && m.role === 'CB' && !m.isEjected);
+  const mf = mfPlayer ?? players.find((m) => m.team === team && m.role === 'MF' && !m.isEjected);
+  const threats = rankDefensiveThreats(enemies, ownGoalX, dir);
+
+  const cbHoldingLineOrEjected = !cb || Boolean(cb.hasGKCommand && cb.markingTargetId === null);
+  const cbMarkedThreat =
+    !cbHoldingLineOrEjected && cb.markingTargetId
+      ? threats.find((t) => t.id === cb.markingTargetId)
+      : undefined;
+  const cbMark = cbHoldingLineOrEjected
+    ? undefined
+    : cbMarkedThreat &&
+        threats[0] &&
+        (cbMarkedThreat.id === threats[0].id ||
+          dist2D(cbMarkedThreat.x, cbMarkedThreat.z, ownGoalX, 0) <=
+            dist2D(threats[0].x, threats[0].z, ownGoalX, 0) + 2.5 ||
+          dist2D(cb.x, cb.z, cbMarkedThreat.x, cbMarkedThreat.z) < dist2D(cb.x, cb.z, threats[0].x, threats[0].z))
+      ? cbMarkedThreat
+      : threats[0];
+
+  const opposingFWs = threats.filter((t) => t.role === 'FW_L' || t.role === 'FW_R');
+  const remainingThreat =
+    opposingFWs.find((fw) => !cbMark || fw.id !== cbMark.id) ||
+    threats.find((t) => !cbMark || t.id !== cbMark.id) ||
+    threats[0];
+
+  const ownHalfOpps = threats.filter((t) => t.x * dir <= 1.5);
+  const poss = getTeamPossessionState(players, ball);
+  const ownGKHolds = players.some((m) => m.team === team && m.role === 'GK' && ball.inGKHandsId === m.id);
+  const teamHasBallNow = (team === 'home' ? poss.homeHasBall : poss.awayHasBall) || ownGKHolds;
+  const mfDangerInOwnHalf =
+    ownHalfOpps.length >= 2 ||
+    Boolean(remainingThreat && remainingThreat.x * dir <= 1.5 && ownHalfOpps.length >= 1) ||
+    (!teamHasBallNow && ball.x * dir < -2.0 && ownHalfOpps.length >= 1);
+
+  const mfStamina = mf?.stamina ?? 80;
+  const mfRecSpd = mfStamina < 32 ? 3.95 : mfStamina < 55 ? 4.35 : 4.65;
+  const fwRunningBack = Boolean(remainingThreat && remainingThreat.vx * dir < -0.55);
+  const transitionWindowSec = fwRunningBack ? 1.05 : 1.28;
+  const turnDelaySec = 0.22;
+  const safeLeadOverFW = clamp(mfRecSpd * (transitionWindowSec - turnDelaySec), 3.6, 5.8);
+
+  let maxSupportProg = 9.2;
+  if (remainingThreat) {
+    const fwProjProg = (remainingThreat.x + remainingThreat.vx * 0.25) * dir;
+    const rawMaxProg = fwProjProg + safeLeadOverFW;
+    maxSupportProg = mfDangerInOwnHalf
+      ? clamp(Math.min(rawMaxProg, fwProjProg + 3.2, 2.4), -10.5, 2.4)
+      : clamp(rawMaxProg, -7.5, 9.2);
+  }
+  const maxRecoveryRadius = clamp(mfRecSpd * 1.48, 5.6, 7.4);
+
+  return {
+    cb,
+    cbMark,
+    remainingThreat,
+    threats,
+    ownHalfOppsCount: ownHalfOpps.length,
+    mfDangerInOwnHalf,
+    safeLeadOverFW,
+    maxSupportProg,
+    maxRecoveryRadius,
+  };
+}
+
 function computeDiagonalGoalSideMark(
   tx: number,
   tz: number,
@@ -2301,6 +2551,41 @@ function computeDiagonalGoalSideMark(
   return {
     x: markX,
     z: clamp(markZ, -HALF_W + 1.2, HALF_W - 1.2),
+  };
+}
+
+function computePassLaneScreenSlot(
+  ballX: number,
+  ballZ: number,
+  ux: number,
+  uz: number,
+  ownGoalX: number,
+  dir: number,
+  distFromThreat: number,
+  goalSideWeight: number,
+  insideWidthCap = BOX_WIDTH * 0.49
+): { x: number; z: number } {
+  const diag = computeDiagonalGoalSideMark(ux, uz, ownGoalX, dir, distFromThreat, insideWidthCap);
+  const toBallX = ballX - ux;
+  const toBallZ = ballZ - uz;
+  const toBallLen = Math.hypot(toBallX, toBallZ);
+  if (toBallLen < 1.1) return diag;
+
+  const gx = ownGoalX - ux;
+  const gz = 0 - uz;
+  const gLen = Math.max(0.1, Math.hypot(gx, gz));
+  const laneWeight = clamp(1 - goalSideWeight, 0.15, 0.85);
+  const mixX = (toBallX / toBallLen) * laneWeight + (gx / gLen) * goalSideWeight;
+  const mixZ = (toBallZ / toBallLen) * laneWeight + (gz / gLen) * goalSideWeight;
+  const mixLen = Math.max(0.05, Math.hypot(mixX, mixZ));
+  const sx = ux + (mixX / mixLen) * distFromThreat;
+  let sz = uz + (mixZ / mixLen) * distFromThreat;
+  if ((ux - ownGoalX) * dir < 18.5) {
+    sz = clamp(sz, -insideWidthCap, insideWidthCap);
+  }
+  return {
+    x: sx,
+    z: clamp(sz, -HALF_W + 1.2, HALF_W - 1.2),
   };
 }
 
@@ -2396,24 +2681,10 @@ export function getDefensiveMarkingTarget(
   }
 
   if (p.role === 'MF') {
-    const cb = players.find((m) => m.team === p.team && m.role === 'CB' && !m.isEjected);
-    // Validate cb.markingTargetId dynamically so stale CB targets never leave threats[0] uncovered
-    const cbHoldingLineOrEjected = !cb || Boolean(cb.hasGKCommand && cb.markingTargetId === null);
-    const cbMarkedThreat =
-      !cbHoldingLineOrEjected && cb.markingTargetId
-        ? threats.find((t) => t.id === cb.markingTargetId)
-        : undefined;
-    const cbMark = cbHoldingLineOrEjected
-      ? undefined
-      : cbMarkedThreat &&
-          threats[0] &&
-          (cbMarkedThreat.id === threats[0].id ||
-            dist2D(cbMarkedThreat.x, cbMarkedThreat.z, ownGoalX, 0) <=
-              dist2D(threats[0].x, threats[0].z, ownGoalX, 0) + 2.5 ||
-            dist2D(cb.x, cb.z, cbMarkedThreat.x, cbMarkedThreat.z) < dist2D(cb.x, cb.z, threats[0].x, threats[0].z))
-        ? cbMarkedThreat
-        : threats[0];
-    const remainingThreat = threats.find((t) => !cbMark || t.id !== cbMark.id);
+    const mfInfo = computeMFRecoveryCeiling(p.team, players, ball, half, p);
+    const cb = mfInfo.cb;
+    const cbMark = mfInfo.cbMark;
+    const remainingThreat = mfInfo.remainingThreat;
     const deepDangerThreats = threats.filter(
       (t) => dist2D(t.x, t.z, ownGoalX, 0) < 17.0 || (t.x - ownGoalX) * dir < 16.5
     );
@@ -2433,7 +2704,8 @@ export function getDefensiveMarkingTarget(
       const lead = spotted ? 0.18 : 0.04;
       const ux = remainingThreat.x + remainingThreat.vx * lead;
       const uz = remainingThreat.z + remainingThreat.vz * lead;
-      const remDiag = computeDiagonalGoalSideMark(ux, uz, ownGoalX, dir, 0.96);
+      // Blend tight inside goal-side cover with ball-to-FW pass-lane interception
+      const remDiag = computePassLaneScreenSlot(ball.x, ball.z, ux, uz, ownGoalX, dir, 0.96, 0.62);
       const tx = clampFromOwn(dir, remDiag.x, 3.6, 12.5);
       let tz = remDiag.z;
       if (cb && dist2D(tx, tz, cb.x, cb.z) < 2.1) {
@@ -2447,7 +2719,7 @@ export function getDefensiveMarkingTarget(
         urgent: true,
         jockey: dist2D(p.x, p.z, ux, uz) < 2.5,
         faceTarget: mfGoalSideOfRunner ? { x: p.x + dir * 4.5, z: uz * 0.5 + ball.z * 0.5 } : { x: ux, z: uz },
-        label: `MF hỗ trợ bên trong chéo gôn kèm #${remainingThreat.number} (1v2)`,
+        label: `MF hỗ trợ bên trong chéo gôn cắt đường chuyền #${remainingThreat.number} (1v2)`,
       };
     }
 
@@ -2460,20 +2732,32 @@ export function getDefensiveMarkingTarget(
     const farPostX = clampFromOwn(dir, (ownGoalX + dir * 6.4) * 0.55 + block.mfLineX * 0.45, 4.5, 12.5);
     const farPostZ = clamp(farPostSide * 3.0 + block.shiftZ * 0.35, -BOX_WIDTH * 0.49, BOX_WIDTH * 0.49);
 
-    if (remainingThreat && (remainingThreat.x - ownGoalX) * dir < 25.5) {
+    if (remainingThreat && (remainingThreat.x - ownGoalX) * dir < 27.5) {
       p.markingTargetId = remainingThreat.id;
       const vis = getVisionConfidence(p, remainingThreat.x, remainingThreat.z);
       const spotted = vis > 0.25 || dist2D(p.x, p.z, remainingThreat.x, remainingThreat.z) < 4.5;
       const lead = spotted ? (enemyControlsBallAtFeet ? 0.18 : 0.22) : 0.06;
       const ux = remainingThreat.x + remainingThreat.vx * lead;
       const uz = remainingThreat.z + remainingThreat.vz * lead;
-      const remDiag = computeDiagonalGoalSideMark(ux, uz, ownGoalX, dir, 1.06);
-      const markX = clampFromOwn(dir, remDiag.x, 4.8, 12.5);
-      const markZ = remDiag.z;
       const threatInMidOrOwnHalf = (remainingThreat.x - ownGoalX) * dir < 20.5;
       const threatDeep = (ux - ownGoalX) * dir < 17.5;
-      let tx = threatDeep ? markX : threatInMidOrOwnHalf ? farPostX * 0.20 + markX * 0.80 : farPostX * 0.35 + markX * 0.65;
-      let tz = threatDeep ? markZ : threatInMidOrOwnHalf ? farPostZ * 0.22 + markZ * 0.78 : farPostZ * 0.42 + markZ * 0.58;
+      const ballAheadOfThreat = (ball.x - ux) * dir > 0.6;
+      // Stand directly on ball -> FW passing lane when carrier looks to pass into remainingFW, keeping goal-side when threat is deep
+      const laneWeight = threatDeep ? 0.64 : ballAheadOfThreat ? 0.38 : 0.54;
+      const screenSlot = computePassLaneScreenSlot(
+        ball.x,
+        ball.z,
+        ux,
+        uz,
+        ownGoalX,
+        dir,
+        threatDeep ? 1.04 : 1.18,
+        laneWeight
+      );
+      const markX = clampFromOwn(dir, screenSlot.x, 4.8, 12.5);
+      const markZ = screenSlot.z;
+      let tx = threatDeep ? markX : threatInMidOrOwnHalf ? farPostX * 0.16 + markX * 0.84 : farPostX * 0.34 + markX * 0.66;
+      let tz = threatDeep ? markZ : threatInMidOrOwnHalf ? farPostZ * 0.18 + markZ * 0.82 : farPostZ * 0.40 + markZ * 0.60;
       if (threatInMidOrOwnHalf) {
         if (cb && dist2D(tx, tz, cb.x, cb.z) < 2.15) {
           const pushZ = tz >= cb.z ? 1 : -1;
@@ -2491,8 +2775,8 @@ export function getDefensiveMarkingTarget(
         jockey: threatInMidOrOwnHalf && dist2D(p.x, p.z, ux, uz) < 2.5,
         faceTarget: mfGoalSideOfThreat ? { x: p.x + dir * 4.5, z: uz * 0.5 + ball.z * 0.5 } : { x: ux, z: uz },
         label: threatInMidOrOwnHalf
-          ? `MF lùi chéo trong sau lưng kèm #${remainingThreat.number}`
-          : `MF kèm cột hai & để CB thủ 1v1 #${remainingThreat.number}`,
+          ? `MF chặn đường chuyền & kèm #${remainingThreat.number}`
+          : `MF kèm cột hai & chắn đường chuyền #${remainingThreat.number} (1v1)`,
       };
     }
 
@@ -2726,30 +3010,16 @@ export function findOpenAttackingPocket(
   }
 
   if (p.role === 'MF') {
-    const cb = players.find((m) => m.team === p.team && m.role === 'CB' && !m.isEjected);
+    const mfInfo = computeMFRecoveryCeiling(p.team, players, ball, half, p);
+    const cb = mfInfo.cb;
+    const secondThreat = mfInfo.remainingThreat;
+    const mfDangerInOwnHalf = mfInfo.mfDangerInOwnHalf;
     const fws = players.filter((m) => m.team === p.team && !m.isEjected && (m.role === 'FW_L' || m.role === 'FW_R'));
     const ownGoalX = -dir * HALF_L;
-    const midThreats = rankDefensiveThreats(enemies, ownGoalX, dir);
-    const cbMarkedThreat = cb?.markingTargetId ? midThreats.find((t) => t.id === cb.markingTargetId) : undefined;
-    const primaryThreat =
-      cbMarkedThreat &&
-      midThreats[0] &&
-      (cbMarkedThreat.id === midThreats[0].id ||
-        dist2D(cbMarkedThreat.x, cbMarkedThreat.z, ownGoalX, 0) <=
-          dist2D(midThreats[0].x, midThreats[0].z, ownGoalX, 0) + 2.5)
-        ? cbMarkedThreat
-        : midThreats[0];
-    const secondThreat = midThreats.find((t) => !primaryThreat || t.id !== primaryThreat.id) || midThreats[0];
-    const ownHalfThreats = midThreats.filter((t) => t.x * dir <= 1.5);
     const poss = getTeamPossessionState(players, ball);
     const ownGKHolds = players.some((m) => m.team === p.team && m.role === 'GK' && ball.inGKHandsId === m.id);
     const teamHasBallNow = (p.team === 'home' ? poss.homeHasBall : poss.awayHasBall) || ownGKHolds;
-    const mfDangerInOwnHalf =
-      ownHalfThreats.length >= 2 ||
-      Boolean(secondThreat && secondThreat.x * dir <= 1.5 && ownHalfThreats.length >= 1) ||
-      (!teamHasBallNow && ball.x * dir < -2.0 && ownHalfThreats.length >= 1);
 
-    // MF attacks forward ONLY on fast counter-attack when own-half danger is cleared!
     const oppsAheadOfBall = enemies.filter((e) => e.role !== 'GK' && (e.x - ball.x) * dir >= -1.2).length;
     const isFastCounterAttack = Boolean(
       teamHasBallNow &&
@@ -2758,18 +3028,29 @@ export function findOpenAttackingPocket(
         (ball.vx * dir > 2.8 || (ball.x * dir > 1.8 && oppsAheadOfBall <= 2))
     );
 
-    const mfMaxFromOpp = mfDangerInOwnHalf ? 15.5 : isFastCounterAttack ? 8.5 : 13.5;
+    const mfMaxProg = mfInfo.maxSupportProg;
+    const mfMaxFromOpp = Math.max(8.5, HALF_L - mfMaxProg);
     const mfOppSide = Math.abs(ball.z) < 0.05 ? -dir : ball.z > 0 ? -1 : 1;
     const cbLockedOwnHalf = Boolean(cb && cb.markingTargetId);
+    const ballDeepBuildup = ball.x * dir <= -2.0;
 
-    // When teammate holds ball (not fast counter & not 2v1 danger), MF stays shoulder-to-shoulder with tracked FW (never behind)
-    if (teamHasBallNow && !isFastCounterAttack && !mfDangerInOwnHalf && secondThreat && secondThreat.x * dir <= 6.5) {
+    // During calm deep own-half buildup while unmarked opposing FW sits ahead in midfield, hold shoulder/pass-lane contact
+    if (
+      teamHasBallNow &&
+      ballDeepBuildup &&
+      !isFastCounterAttack &&
+      !mfDangerInOwnHalf &&
+      secondThreat &&
+      secondThreat.x * dir <= 6.5 &&
+      (secondThreat.x - ball.x) * dir > 3.0
+    ) {
       const inwardSign = Math.abs(secondThreat.z) > 0.25 ? -Math.sign(secondThreat.z) : mfOppSide;
-      const shoulderX = clampFromOwn(dir, secondThreat.x + dir * 0.10, 6.2, 13.5);
+      const shoulderX = clampFromOwn(dir, secondThreat.x + dir * 0.10, 6.2, mfMaxFromOpp);
       let shoulderZ = clamp(secondThreat.z + inwardSign * 1.15, -BOX_WIDTH * 0.52, BOX_WIDTH * 0.52);
       if (cb && dist2D(shoulderX, shoulderZ, cb.x, cb.z) < 3.6) {
         shoulderZ = clamp(secondThreat.z + inwardSign * 1.45, -HALF_W + 1.4, HALF_W - 1.4);
       }
+      p.markingTargetId = secondThreat.id;
       return {
         x: shoulderX,
         z: shoulderZ,
@@ -2777,34 +3058,50 @@ export function findOpenAttackingPocket(
       };
     }
 
+    p.markingTargetId = secondThreat ? secondThreat.id : null;
+    const safeSupportPush = teamHasBallNow && !mfDangerInOwnHalf;
     const beatPushX = mfDangerInOwnHalf
       ? clampFromOwn(dir, Math.min(ball.x * dir + 1.2, 1.5) * dir, 9.5, mfMaxFromOpp)
       : isFastCounterAttack && cbLockedOwnHalf
-        ? clampFromOwn(dir, dir * 5.8, 9.5, 8.5)
-        : clampFromOwn(dir, block.mfLineX, 9.5, mfMaxFromOpp);
+        ? clampFromOwn(dir, dir * Math.min(6.4, mfMaxProg), 9.5, mfMaxFromOpp)
+        : clampFromOwn(dir, Math.max(block.mfLineX * dir, ball.x * dir - 1.4) * dir, 9.5, mfMaxFromOpp);
 
     const candidates = [
       { x: clampFromOwn(dir, block.mfLineX, 9.5, mfMaxFromOpp), z: clamp(block.shiftZ + mfOppSide * 1.9, -6.6, 6.6) },
       { x: beatPushX, z: clamp(block.shiftZ * 0.55 + mfOppSide * 2.4, -6.8, 6.8) },
-      { x: clampFromOwn(dir, ball.x - dir * 2.2, 9.5, mfMaxFromOpp), z: clamp(-ball.z * 0.45 + block.shiftZ * 0.35, -6.6, 6.6) },
-      { x: clampFromOwn(dir, ball.x + dir * 2.4, 9.5, mfMaxFromOpp), z: clamp(mfOppSide * 4.8 + block.shiftZ * 0.25, -7.4, 7.4) },
-      { x: clampFromOwn(dir, oppGoalX - dir * 10.2, 9.5, mfMaxFromOpp), z: clamp(mfOppSide * 3.4, -6.5, 6.5) },
-      { x: clampFromOwn(dir, ball.x + dir * 0.8, 9.5, mfMaxFromOpp), z: clamp(block.shiftZ, -4.5, 4.5) },
+      { x: clampFromOwn(dir, ball.x - dir * 2.0, 9.5, mfMaxFromOpp), z: clamp(-ball.z * 0.45 + block.shiftZ * 0.35, -6.6, 6.6) },
+      { x: clampFromOwn(dir, ball.x + dir * 2.2, 9.5, mfMaxFromOpp), z: clamp(mfOppSide * 4.2 + block.shiftZ * 0.25, -7.2, 7.2) },
+      { x: clampFromOwn(dir, oppGoalX - dir * 9.8, 9.5, mfMaxFromOpp), z: clamp(mfOppSide * 3.2, -6.5, 6.5) },
+      { x: clampFromOwn(dir, ball.x + dir * 0.6, 9.5, mfMaxFromOpp), z: clamp(block.shiftZ, -4.5, 4.5) },
     ];
-    if (secondThreat && secondThreat.x * dir <= 7.0) {
-      // Dropped behind secondThreat along inside diagonal toward goal when not holding ball / defending
-      const remDiag = computeDiagonalGoalSideMark(
+    if (secondThreat && secondThreat.x * dir <= 8.5) {
+      const remScreen = computePassLaneScreenSlot(
+        ball.x,
+        ball.z,
         secondThreat.x,
         secondThreat.z,
         ownGoalX,
         dir,
-        mfDangerInOwnHalf ? 1.15 : 1.35
+        mfDangerInOwnHalf ? 1.15 : 1.35,
+        0.48
       );
       candidates.push({
-        x: clampFromOwn(dir, remDiag.x, 5.5, mfMaxFromOpp),
-        z: remDiag.z,
+        x: clampFromOwn(dir, remScreen.x, 5.5, mfMaxFromOpp),
+        z: remScreen.z,
       });
+      if (safeSupportPush) {
+        // High support triangle anchored within sprint recovery reach of secondThreat & screening ball->FW channel
+        const highSupportX = clampFromOwn(
+          dir,
+          Math.min(Math.max(ball.x * dir - 0.8, secondThreat.x * dir + 2.4), mfMaxProg) * dir,
+          7.5,
+          mfMaxFromOpp
+        );
+        const laneZ = clamp(secondThreat.z * 0.55 + ball.z * 0.25, -6.2, 6.2);
+        candidates.push({ x: highSupportX, z: laneZ });
+      }
     }
+
     let best = candidates[0];
     let bestScore = -999;
     for (const c of candidates) {
@@ -2820,16 +3117,16 @@ export function findOpenAttackingPocket(
         effSpace = Math.min(effSpace, ed - Math.max(0, closing) * 0.32);
         const seg = pointToSegmentDist(e.x, e.z, ball.x, ball.z, c.x, c.z);
         const incomingDot = ed > 0.08 ? ((e.x - c.x) * toBallX + (e.z - c.z) * toBallZ) / ed : 1;
-        if (isFastCounterAttack && seg.t >= 0.50 && seg.t <= 1.06 && seg.dist < 1.35) {
-          incomingSidePenalty = Math.max(incomingSidePenalty, (1.35 - seg.dist) * 2.2);
-        } else if (isFastCounterAttack && incomingDot > 0.30 && ed < 2.6 && seg.dist < 1.65) {
-          incomingSidePenalty = Math.max(incomingSidePenalty, 1.25);
+        if (safeSupportPush && seg.t >= 0.50 && seg.t <= 1.06 && seg.dist < 1.35) {
+          incomingSidePenalty = Math.max(incomingSidePenalty, (1.35 - seg.dist) * 2.0);
+        } else if (safeSupportPush && incomingDot > 0.30 && ed < 2.6 && seg.dist < 1.65) {
+          incomingSidePenalty = Math.max(incomingSidePenalty, 1.15);
         }
       }
       const space = Math.min(minDistToPlayers(c.x, c.z, enemies), effSpace);
       const lane = evaluatePassLane(ball.x, ball.z, c.x, c.z, enemies);
       const cbDist = cb ? dist2D(c.x, c.z, cb.x, cb.z) : 8;
-      const minCbSep = mfDangerInOwnHalf ? 2.4 : 4.8;
+      const minCbSep = mfDangerInOwnHalf ? 2.4 : 4.5;
       const cbPenalty = cbDist < minCbSep ? -(minCbSep - cbDist) * 2.2 - 2.0 : cbDist > 12.2 ? -(cbDist - 12.2) * 0.45 : 0;
       let fwPenalty = 0;
       for (const fw of fws) {
@@ -2837,26 +3134,48 @@ export function findOpenAttackingPocket(
         if (fd < 3.4) fwPenalty -= (3.4 - fd) * 1.5;
       }
       const gkAvoid = oppGK && dist2D(c.x, c.z, oppGK.x, oppGK.z) < 4.0 ? -3.0 : 0;
-      const screenDist = secondThreat ? dist2D(c.x, c.z, secondThreat.x, secondThreat.z) : 99;
+
+      // Sprint recovery budget check against secondThreat ("tính kịp thời gian chạy lại kèm FW")
+      const distToTrackedFW = secondThreat ? dist2D(c.x, c.z, secondThreat.x, secondThreat.z) : 0;
+      const recoveryPenalty =
+        secondThreat && distToTrackedFW > mfInfo.maxRecoveryRadius
+          ? -(distToTrackedFW - mfInfo.maxRecoveryRadius) * (safeSupportPush ? 1.85 : 2.4)
+          : 0;
+
+      // Ball -> secondThreat counter/pass-lane interception bonus
+      let passLaneScreenBonus = 0;
+      if (secondThreat && dist2D(ball.x, ball.z, secondThreat.x, secondThreat.z) > 1.8) {
+        const seg = pointToSegmentDist(c.x, c.z, ball.x, ball.z, secondThreat.x, secondThreat.z);
+        if (seg.t >= 0.25 && seg.t <= 1.05 && seg.dist < 2.2) {
+          passLaneScreenBonus = (1 - seg.dist / 2.2) * (mfDangerInOwnHalf ? 2.3 : 1.45);
+        }
+      }
+
       const screenBonus =
-        secondThreat && secondThreat.x * dir <= 7.0 && screenDist < 3.6
-          ? mfDangerInOwnHalf || !isFastCounterAttack
-            ? 1.75 + clamp(1 - screenDist / 3.6, 0, 1) * 0.9
-            : 0.65
+        secondThreat && secondThreat.x * dir <= 7.5 && distToTrackedFW < 4.2
+          ? mfDangerInOwnHalf || !safeSupportPush
+            ? 1.75 + clamp(1 - distToTrackedFW / 4.2, 0, 1) * 0.9
+            : 0.75
           : 0;
       const attackSupportBonus =
-        isFastCounterAttack && cbLockedOwnHalf && c.x * dir > 0.5 && c.x * dir <= 8.5 && lane >= 0.58 ? 0.65 : 0;
+        safeSupportPush && c.x * dir > 0.2 && c.x * dir <= mfMaxFromOpp && lane >= 0.52
+          ? isFastCounterAttack
+            ? 1.05
+            : 0.92
+          : 0;
       const blockCohesion =
         clamp(1 - Math.abs(c.x - block.mfLineX) / 6.5, 0, 1) * (mfDangerInOwnHalf ? 0.45 : 1.1) +
         clamp(1 - Math.abs(c.z - block.shiftZ) / 7.5, 0, 1) * 0.45;
       const s =
         space * 1.15 +
-        lane * (mfDangerInOwnHalf ? 3.1 : isFastCounterAttack ? 4.4 : 3.4) +
+        lane * (mfDangerInOwnHalf ? 3.1 : isFastCounterAttack ? 4.2 : 3.5) +
         screenBonus +
+        passLaneScreenBonus +
         attackSupportBonus +
         blockCohesion +
         cbPenalty +
         fwPenalty +
+        recoveryPenalty +
         gkAvoid -
         incomingSidePenalty;
       if (s > bestScore) {
@@ -2870,8 +3189,10 @@ export function findOpenAttackingPocket(
       label: mfDangerInOwnHalf
         ? 'MF bọc tuyến giữa cảnh giác phản công 2 người sân nhà'
         : isFastCounterAttack
-          ? 'MF dâng hỗ trợ phản công nhanh'
-          : 'MF giữ tuyến giữa sẵn sàng thủ phụ sau lưng FW',
+          ? 'MF dâng hỗ trợ phản công nhanh trong tầm lùi về'
+          : safeSupportPush
+            ? 'MF dâng hỗ trợ tấn công vừa tầm lùi kèm FW'
+            : 'MF giữ tuyến giữa sẵn sàng thủ phụ sau lưng FW',
     };
   }
 

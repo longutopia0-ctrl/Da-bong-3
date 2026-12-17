@@ -8,6 +8,7 @@ import {
   LiveMatchSnapshot,
   MatchHUDState,
   MatchPhase,
+  PassStyle,
   PassTelemetry,
   PlayerEntity,
   PreferredFoot,
@@ -23,6 +24,7 @@ import {
 } from '../types/game';
 import { BOX_DEPTH, GOAL_WIDTH, HALF_L, HALF_W } from '../config/pitchDimensions';
 import {
+  PASS_STYLE_LABELS,
   SHOT_STYLE_LABELS,
   createEmptyTeamTelemetry,
   generatePostMatchTacticalAdvice,
@@ -55,7 +57,9 @@ import {
   ShotHeightZone,
   ShotPostZone,
   computeCalibratedPassSpeed,
+  evaluatePassArrivalAndIntercept,
   evaluatePassLane,
+  evaluatePassSafetyAndContext,
   evaluateShotChance,
   findBestPassTarget,
   getTeamPossessionState,
@@ -101,6 +105,10 @@ export interface ThrowInPlan {
   isLoft: boolean;
   isEarlyOpen: boolean;
   isCornerArea: boolean;
+  passStyle?: PassStyle;
+  passSafetyProb?: number;
+  catchSuccessProb?: number;
+  frontMarkedBeforeLine?: boolean;
   reason: string;
 }
 
@@ -117,6 +125,7 @@ export function evaluateThrowInPlan(
   const allEnemies = players.filter((e) => e.team !== taker.team && !e.isEjected);
   const isCornerArea = dir * taker.x >= HALF_L - 8.5;
   const takerEnemyDist = minDistToPlayers(taker.x, taker.z, enemies);
+  const gravity = config.physics?.gravity ?? 22.0;
 
   const candidates = players
     .filter((m) => m.team === taker.team && m.id !== taker.id && !m.isEjected)
@@ -129,27 +138,114 @@ export function evaluateThrowInPlan(
       const mateSpace = minDistToPlayers(m.x, m.z, allEnemies);
       const goalProb =
         m.role === 'GK' ? 0 : evaluateShotChance(m, players, half, config.gkAI.handReachMeters).goalProb;
-      const needsLoft = laneOpen < 0.56 && d >= 4.2;
-      const ballistic = needsLoft
-        ? computeBallisticLoftPass(config.physics.gravity, ballStartY, d, false, 2.05)
-        : {
-            speed: computeCalibratedPassSpeed(
-              config.physics.turfFriction,
-              d,
-              false,
-              laneOpen,
-              mateSpace,
-              takerEnemyDist,
-              false,
-              config.physics
-            ).speed,
-            vy: 0.35,
-          };
+      const forwardGain = dir * (aimX - taker.x);
+
+      // Card A: Ground delivery calibrated to carrier & receiver zone
+      const groundStyle: PassStyle =
+        m.role === 'GK' || (forwardGain < -2.0 && (takerEnemyDist < 3.4 || mateSpace > 3.2))
+          ? 'BACK_SHIELD_PASS'
+          : forwardGain >= 3.0 && mateSpace >= 2.6 && laneOpen >= 0.62
+            ? 'THROUGH_GROUND'
+            : d < 7.8
+              ? 'SHORT_SAFE'
+              : d <= 13.0
+                ? 'MEDIUM_RELAY'
+                : 'LONG_DIRECT';
+      const groundSpeed = computeCalibratedPassSpeed(
+        config.physics.turfFriction,
+        d,
+        false,
+        laneOpen,
+        mateSpace,
+        takerEnemyDist,
+        groundStyle === 'THROUGH_GROUND',
+        config.physics
+      ).speed;
+      const groundArrival = evaluatePassArrivalAndIntercept(
+        taker,
+        m,
+        allEnemies,
+        aimX,
+        aimZ,
+        groundSpeed,
+        false,
+        ballStartY,
+        gravity,
+        groundStyle === 'THROUGH_GROUND'
+      );
+      const groundSafety = evaluatePassSafetyAndContext(
+        taker,
+        m,
+        players,
+        half,
+        aimX,
+        aimZ,
+        groundArrival,
+        takerEnemyDist
+      );
+
+      // Card B: Ballistic loft over front presser / sideline trap when ground line is congested
+      let useLoft = false;
+      let chosenStyle: PassStyle = groundStyle;
+      let chosenSpeed = groundSpeed;
+      let chosenVy = 0.35;
+      let chosenArrival = groundArrival;
+      let chosenSafety = groundSafety;
+
+      if (m.role !== 'GK' && d >= 4.2) {
+        const loft = computeBallisticLoftPass(gravity, ballStartY, d, forwardGain >= 2.5, 2.05);
+        const loftArrival = evaluatePassArrivalAndIntercept(
+          taker,
+          m,
+          allEnemies,
+          aimX,
+          aimZ,
+          loft.speed,
+          true,
+          ballStartY,
+          gravity,
+          true
+        );
+        const loftSafety = evaluatePassSafetyAndContext(
+          taker,
+          m,
+          players,
+          half,
+          aimX,
+          aimZ,
+          loftArrival,
+          takerEnemyDist
+        );
+        const groundScore = groundArrival.catchSuccessProb * 0.56 + groundSafety.passSafetyProb * 0.44;
+        const loftScore = loftArrival.catchSuccessProb * 0.56 + loftSafety.passSafetyProb * 0.44;
+        const groundBlocked =
+          laneOpen < 0.56 ||
+          groundArrival.frontBlockerClose ||
+          groundArrival.frontMarkedBeforeLine ||
+          groundArrival.incomingSideMarked;
+        if (
+          (groundBlocked && !loftArrival.frontBlockerClose && loftScore > groundScore + 0.03) ||
+          loftArrival.catchSuccessProb > groundArrival.catchSuccessProb + 0.14
+        ) {
+          useLoft = true;
+          chosenStyle = d >= 13.0 && !isCornerArea ? 'LONG_DIRECT' : 'THROUGH_LOB';
+          chosenSpeed = loft.speed;
+          chosenVy = loft.vy;
+          chosenArrival = loftArrival;
+          chosenSafety = loftSafety;
+        }
+      }
 
       const isOpenOutfield =
         m.role !== 'GK' &&
         mateSpace >= 2.55 &&
-        (laneOpen >= 0.60 || (needsLoft && mateSpace >= 2.85 && d >= 5.0));
+        !chosenArrival.frontBlockerClose &&
+        !chosenArrival.enemyWinsLandingRace &&
+        !chosenArrival.frontMarkedBeforeLine &&
+        !chosenArrival.incomingSideMarked &&
+        chosenArrival.catchSuccessProb >= 0.56 &&
+        chosenSafety.passSafetyProb >= 0.50 &&
+        (laneOpen >= 0.58 || (useLoft && mateSpace >= 2.85 && d >= 5.0));
 
       return {
         m,
@@ -159,24 +255,37 @@ export function evaluateThrowInPlan(
         laneOpen,
         mateSpace,
         goalProb,
-        needsLoft,
-        speed: ballistic.speed,
-        vy: ballistic.vy,
+        forwardGain,
+        needsLoft: useLoft,
+        passStyle: chosenStyle,
+        speed: chosenSpeed,
+        vy: chosenVy,
+        arrival: chosenArrival,
+        safety: chosenSafety,
         isOpenOutfield,
       };
     });
 
   const openOutfield = candidates.filter((c) => c.isOpenOutfield);
   if (!forceFallback && openOutfield.length > 0) {
-    openOutfield.sort(
-      (a, b) =>
-        b.mateSpace * 0.45 +
-        b.laneOpen * 1.45 +
-        b.goalProb * 0.9 +
-        dir * (b.aimX - taker.x) * 0.04 -
-        (a.mateSpace * 0.45 + a.laneOpen * 1.45 + a.goalProb * 0.9 + dir * (a.aimX - taker.x) * 0.04)
-    );
+    openOutfield.sort((a, b) => {
+      const scoreB =
+        b.arrival.catchSuccessProb * 1.65 +
+        b.safety.passSafetyProb * 1.55 +
+        b.goalProb * 0.85 +
+        b.safety.outletScore * 0.35 +
+        b.forwardGain * 0.04;
+      const scoreA =
+        a.arrival.catchSuccessProb * 1.65 +
+        a.safety.passSafetyProb * 1.55 +
+        a.goalProb * 0.85 +
+        a.safety.outletScore * 0.35 +
+        a.forwardGain * 0.04;
+      return scoreB - scoreA;
+    });
     const chosen = openOutfield[0];
+    const safetyPct = Math.round(chosen.safety.passSafetyProb * 100);
+    const successPct = Math.round(chosen.arrival.catchSuccessProb * 100);
     return {
       receiver: chosen.m,
       aimX: chosen.aimX,
@@ -186,7 +295,11 @@ export function evaluateThrowInPlan(
       isLoft: chosen.needsLoft,
       isEarlyOpen: true,
       isCornerArea,
-      reason: 'Đá biên ngay khi đồng đội thoát kèm thoáng',
+      passStyle: chosen.passStyle,
+      passSafetyProb: chosen.safety.passSafetyProb,
+      catchSuccessProb: chosen.arrival.catchSuccessProb,
+      frontMarkedBeforeLine: chosen.arrival.frontMarkedBeforeLine,
+      reason: `Đá biên ngay (${PASS_STYLE_LABELS[chosen.passStyle]} · An toàn ${safetyPct}% · Nhận ${successPct}%)`,
     };
   }
 
@@ -207,13 +320,21 @@ export function evaluateThrowInPlan(
   if (isCornerArea) {
     const outfieldCandidates = candidates.filter((c) => c.m.role !== 'GK');
     const pool = outfieldCandidates.length > 0 ? outfieldCandidates : candidates;
-    pool.sort(
-      (a, b) =>
-        b.goalProb * 2.6 +
-        b.laneOpen * 0.45 +
-        Math.min(b.mateSpace, 4.0) * 0.15 -
-        (a.goalProb * 2.6 + a.laneOpen * 0.45 + Math.min(a.mateSpace, 4.0) * 0.15)
-    );
+    pool.sort((a, b) => {
+      const scoreB =
+        b.goalProb * 2.5 +
+        b.arrival.catchSuccessProb * 0.95 +
+        b.safety.passSafetyProb * 0.55 -
+        (b.arrival.frontMarkedBeforeLine ? 0.35 : 0) -
+        (b.arrival.enemyWinsLandingRace ? 0.45 : 0);
+      const scoreA =
+        a.goalProb * 2.5 +
+        a.arrival.catchSuccessProb * 0.95 +
+        a.safety.passSafetyProb * 0.55 -
+        (a.arrival.frontMarkedBeforeLine ? 0.35 : 0) -
+        (a.arrival.enemyWinsLandingRace ? 0.45 : 0);
+      return scoreB - scoreA;
+    });
     const chosen = pool[0];
     return {
       receiver: chosen.m,
@@ -224,25 +345,39 @@ export function evaluateThrowInPlan(
       isLoft: chosen.needsLoft,
       isEarlyOpen: false,
       isCornerArea: true,
-      reason: 'Hết 3s góc biên: chuyền cho đồng đội có tỷ lệ ghi bàn cao nhất',
+      passStyle: chosen.passStyle,
+      passSafetyProb: chosen.safety.passSafetyProb,
+      catchSuccessProb: chosen.arrival.catchSuccessProb,
+      frontMarkedBeforeLine: chosen.arrival.frontMarkedBeforeLine,
+      reason: `Hết 3s góc biên (${PASS_STYLE_LABELS[chosen.passStyle]}): chuyền cho đồng đội có tỷ lệ ghi bàn cao nhất`,
     };
   }
 
-  // Sideline throw-in fallback: prioritize safest teammate (explicitly including own GK)
+  // Sideline throw-in fallback: score Retention Safety & Reception Success distinctly (prefer GK reset when outfield is pressured)
+  const bestOutfieldScore = Math.max(
+    0,
+    ...candidates
+      .filter((c) => c.m.role !== 'GK')
+      .map((c) => Math.min(c.safety.passSafetyProb, c.arrival.catchSuccessProb) - (c.arrival.frontMarkedBeforeLine ? 0.3 : 0))
+  );
   candidates.sort((a, b) => {
-    const safetyA =
-      a.laneOpen * 1.55 +
-      Math.min(a.mateSpace, 5.5) * 0.42 +
-      (a.m.role === 'GK' ? 0.45 : 0) -
-      (a.d > 16.5 ? 0.25 : 0);
-    const safetyB =
-      b.laneOpen * 1.55 +
-      Math.min(b.mateSpace, 5.5) * 0.42 +
-      (b.m.role === 'GK' ? 0.45 : 0) -
-      (b.d > 16.5 ? 0.25 : 0);
-    return safetyB - safetyA;
+    const score = (c: (typeof candidates)[number]) =>
+      c.safety.passSafetyProb * 1.45 +
+      c.arrival.catchSuccessProb * 1.25 +
+      c.safety.outletScore * 0.25 +
+      c.goalProb * 0.35 +
+      (c.m.role !== 'GK' && c.forwardGain > 0 ? 0.08 : 0) +
+      (c.m.role === 'GK' && c.safety.passSafetyProb >= 0.58 && bestOutfieldScore < 0.62 ? 0.28 : 0) -
+      (c.arrival.frontMarkedBeforeLine ? 0.42 : 0) -
+      (c.arrival.frontBlockerClose ? 0.38 : 0) -
+      (c.arrival.enemyWinsLandingRace ? 0.34 : 0) -
+      (c.safety.boundaryTrapped ? 0.20 : 0) -
+      (c.d > 16.5 ? 0.18 : 0);
+    return score(b) - score(a);
   });
   const safest = candidates[0];
+  const safetyPct = Math.round(safest.safety.passSafetyProb * 100);
+  const successPct = Math.round(safest.arrival.catchSuccessProb * 100);
   return {
     receiver: safest.m,
     aimX: safest.aimX,
@@ -252,10 +387,14 @@ export function evaluateThrowInPlan(
     isLoft: safest.needsLoft,
     isEarlyOpen: false,
     isCornerArea: false,
+    passStyle: safest.passStyle,
+    passSafetyProb: safest.safety.passSafetyProb,
+    catchSuccessProb: safest.arrival.catchSuccessProb,
+    frontMarkedBeforeLine: safest.arrival.frontMarkedBeforeLine,
     reason:
       safest.m.role === 'GK'
-        ? 'Hết 3s biên dọc: trả bóng an toàn về thủ môn'
-        : 'Hết 3s biên dọc: chuyền vào vị trí an toàn nhất',
+        ? `Hết 3s biên dọc: trả bóng an toàn về thủ môn (${PASS_STYLE_LABELS[safest.passStyle]} · An toàn ${safetyPct}%)`
+        : `Hết 3s biên dọc: ${PASS_STYLE_LABELS[safest.passStyle]} (An toàn ${safetyPct}% · Nhận ${successPct}%)`,
   };
 }
 
@@ -599,9 +738,13 @@ export class FootballSimulation {
     this.referee.redCards = {};
     this.referee.hiddenCardNotes = {};
     this.referee.advantageState = null;
+    this.ballPhysicsState.postClangCooldown = 0;
     this.players.forEach((pl) => {
       pl.isEjected = false;
       pl.offballRun = null;
+      pl.stamina = 100;
+      pl.actionDuration = 0;
+      delete pl.gkDiveTargetY;
     });
     this.aiFocusSummary = 'Đang khởi động trận đấu 5v5';
     this.resetPositionsForKickoff(this.kickoffTeam);
@@ -1038,7 +1181,7 @@ export class FootballSimulation {
     this.referee.phase = phase;
     this.referee.phaseTimer =
       phase === 'PENALTY' || phase === 'FREE_KICK' ? 1.15 : phase === 'THROW_IN' ? 0.65 : 0.85;
-    this.setPieceWaitCap = phase === 'THROW_IN' ? 5.2 : 3.4;
+    this.setPieceWaitCap = phase === 'THROW_IN' ? 5.2 : phase === 'CORNER' ? 7.8 : 4.2;
     this.setPieceReadyToRestart = false;
     this.setPieceWhistleBlown = false;
     this.throwInObsElapsed = 0;
@@ -1106,15 +1249,25 @@ export class FootballSimulation {
       ref.phaseTimer -= dt;
       this.setPieceWaitCap -= dt;
       const taker = this.players.find((p) => p.id === ref.takerId);
+      const takerArrived =
+        !taker || dist2D(taker.x, taker.z, ref.setPiecePos.x, ref.setPiecePos.z) <= 1.15;
 
       if (!this.setPieceWhistleBlown) {
         const readyForWhistle =
           ref.phaseTimer <= 0 &&
-          (this.setPieceReadyToRestart || this.setPieceWaitCap <= this.throwInSafeDeadline);
+          ((this.setPieceReadyToRestart && takerArrived) ||
+            (takerArrived && this.setPieceWaitCap <= this.throwInSafeDeadline) ||
+            this.setPieceWaitCap <= -1.2);
         if (!readyForWhistle) {
-          if (taker) taker.lastActionLabel = 'Chờ còi trọng tài đá biên';
+          if (taker) {
+            taker.lastActionLabel = takerArrived
+              ? 'Chờ còi trọng tài đá biên'
+              : 'Di chuyển ra đường biên';
+          }
           if (ref.phaseTimer <= 0) {
-            ref.lastCall = 'Trọng tài chờ cầu thủ về đủ vị trí trước khi thổi còi!';
+            ref.lastCall = takerArrived
+              ? 'Trọng tài chờ cầu thủ về đủ vị trí trước khi thổi còi!'
+              : 'Trọng tài chờ cầu thủ ra điểm ném biên...';
           }
           return;
         }
@@ -1150,17 +1303,34 @@ export class FootballSimulation {
       ref.phaseTimer -= dt;
       this.setPieceWaitCap -= dt;
       const taker = this.players.find((p) => p.id === ref.takerId);
+      const takerArrived =
+        !taker ||
+        ref.phase === 'KICKOFF' ||
+        dist2D(taker.x, taker.z, ref.setPiecePos.x, ref.setPiecePos.z) <=
+          (ref.phase === 'CORNER' ? 0.95 : 1.15);
+      const hardTimeoutSec = ref.phase === 'CORNER' ? -2.8 : -2.0;
       const readyForWhistle =
-        (ref.phaseTimer <= 0 && this.setPieceReadyToRestart) || this.setPieceWaitCap <= 0;
+        (ref.phaseTimer <= 0 && this.setPieceReadyToRestart && takerArrived) ||
+        (takerArrived && this.setPieceWaitCap <= 0) ||
+        this.setPieceWaitCap <= hardTimeoutSec;
       if (!this.setPieceWhistleBlown && readyForWhistle) {
         this.setPieceWhistleBlown = true;
         this.sound.playWhistle(false);
         ref.lastCall = 'Tuýt! Trọng tài thổi còi cho tiếp tục!';
         ref.lastCallType = 'info';
         this.executeSetPieceRestart();
-      } else if (ref.phaseTimer <= 0 && !this.setPieceReadyToRestart) {
-        if (taker) taker.lastActionLabel = 'Đợi còi trọng tài mới được đá';
-        ref.lastCall = 'Trọng tài chờ cầu thủ về đủ vị trí...';
+      } else if (ref.phaseTimer <= 0 && (!this.setPieceReadyToRestart || !takerArrived)) {
+        if (taker) {
+          taker.lastActionLabel = takerArrived
+            ? 'Đợi còi trọng tài mới được đá'
+            : ref.phase === 'CORNER'
+              ? 'Chạy ra chấm phạt góc'
+              : 'Di chuyển tới điểm đặt bóng';
+        }
+        ref.lastCall =
+          ref.phase === 'CORNER' && !takerArrived
+            ? 'Trọng tài chờ cầu thủ chạy tới chấm phạt góc...'
+            : 'Trọng tài chờ cầu thủ về đủ vị trí...';
       }
     }
   }
@@ -1348,7 +1518,9 @@ export class FootballSimulation {
           plan.vy,
           'pass',
           0,
-          plan.receiver
+          plan.receiver,
+          false,
+          plan.passStyle
         );
         ref.lastCall = plan.reason;
       } else {
@@ -1727,7 +1899,8 @@ export class FootballSimulation {
     anim: PlayerEntity['animState'],
     spinY: number,
     receiver?: PlayerEntity,
-    isDecisiveAssist = false
+    isDecisiveAssist = false,
+    passStyleOverride?: PassStyle
   ) {
     const b = this.ball;
     const isPassLike = anim === 'pass' || anim === 'header' || anim === 'gkThrow';
@@ -1831,13 +2004,15 @@ export class FootballSimulation {
             ? 'GK phát bóng'
             : anim === 'header'
               ? 'Đánh đầu chuyền'
-              : isLoftPass
-                ? 'Chuyền bổng'
-                : passTier === 'LIGHT'
-                  ? 'Chuyền nhẹ chính xác'
-                  : passTier === 'MEDIUM'
-                    ? 'Chuyền TB ổn định'
-                    : 'Chuyền mạnh vượt tuyến';
+              : passStyleOverride
+                ? PASS_STYLE_LABELS[passStyleOverride]
+                : isLoftPass
+                  ? 'Chuyền bổng'
+                  : passTier === 'LIGHT'
+                    ? 'Chuyền nhẹ chính xác'
+                    : passTier === 'MEDIUM'
+                      ? 'Chuyền TB ổn định'
+                      : 'Chuyền mạnh vượt tuyến';
       this.lastPass = {
         playerId: p.id,
         team: p.team,
@@ -1885,6 +2060,7 @@ export class FootballSimulation {
       shotCornerZone?: ShotPostZone;
       shotHeightTier?: ShotHeightZone;
       headerType?: HeaderMode;
+      scatterAlreadyApplied?: boolean;
     }
   ) {
     this.teamNotes.home.resolvePendingShotAsFail();
@@ -1935,9 +2111,9 @@ export class FootballSimulation {
       postureScatterRad +
       staminaScatterRad +
       shotPowerScatterRad;
-    const finalShotYaw = normalizeAngle(
-      shotYaw + (weakScatterRad > 0 ? (this.rng.next() - 0.5) * weakScatterRad : 0)
-    );
+    const finalShotYaw = extra?.scatterAlreadyApplied
+      ? shotYaw
+      : normalizeAngle(shotYaw + (weakScatterRad > 0 ? (this.rng.next() - 0.5) * weakScatterRad : 0));
 
     const dragArg = clamp(1 - (goalDist * AIR_DRAG_RATE) / Math.max(6, finalSpeed), 0.24, 0.99);
     const flightTime = clamp(-Math.log(dragArg) / AIR_DRAG_RATE, 0.10, 1.85);
@@ -1947,9 +2123,25 @@ export class FootballSimulation {
     b.vx = Math.sin(finalShotYaw) * finalSpeed;
     b.vz = Math.cos(finalShotYaw) * finalSpeed;
     b.vz = Number.isFinite(b.vz) ? b.vz : 0;
-    const minVy = b.y > 0.95 && targetY < b.y - 0.25 ? -3.8 : 0.5;
-    b.vy = clamp(neededVy, minVy, shotStyle === 'CHIP_LOB' ? 13.5 : 11.8);
-    b.spinY = shotStyle === 'FINESSE_CURVE' ? spinY : isWeakFoot ? spinY * 0.78 : spinY;
+    const isLowDriven = shotStyle === 'LOW_DRIVEN';
+    const isLowShot = isLowDriven || extra?.shotHeightMode === 'LOW';
+    const minVy =
+      b.y > 0.95 && targetY < b.y - 0.25
+        ? -3.8
+        : isLowShot
+          ? targetY < b.y - 0.02
+            ? -2.2
+            : 0.02
+          : 0.45;
+    const lowDrivenMaxVy = clamp(
+      Math.sqrt(Math.max(0.05, 2 * this.config.physics.gravity * Math.max(0.03, 0.36 - Math.min(b.y, 0.34)))),
+      1.6,
+      2.65
+    );
+    const maxVy = shotStyle === 'CHIP_LOB' ? 13.5 : isLowDriven ? lowDrivenMaxVy : 11.8;
+    b.vy = clamp(neededVy, minVy, maxVy);
+    const appliedSpin = isLowDriven ? 0 : spinY;
+    b.spinY = shotStyle === 'FINESSE_CURVE' ? appliedSpin : isWeakFoot ? appliedSpin * 0.78 : appliedSpin;
     b.lastTouchTeam = p.team;
     b.lastTouchPlayerId = p.id;
     b.isFootPass = false;
@@ -2002,6 +2194,10 @@ export class FootballSimulation {
       });
     }
 
+    const resolvedHeightTier: ShotHeightZone =
+      extra?.shotHeightTier ?? (targetY >= 1.38 ? 'TOP_A' : targetY >= 0.52 ? 'MID' : 'LOW');
+    const resolvedHeightMode: 'LOW' | 'MID' | 'HIGH' =
+      extra?.shotHeightMode ?? (isLowDriven ? 'LOW' : targetY < 0.48 ? 'LOW' : targetY >= 1.38 ? 'HIGH' : 'MID');
     this.lastShot = {
       playerId: p.id,
       team: p.team,
@@ -2013,12 +2209,12 @@ export class FootballSimulation {
       goalProbPct: Math.round(clamp(accuracyScore, 0, 1) * 100),
       bestCornerLabel: extra?.bestCornerLabel,
       shotCornerZone: extra?.shotCornerZone,
-      shotHeightTier: extra?.shotHeightTier,
+      shotHeightTier: resolvedHeightTier,
       headerType: extra?.headerType,
       foot: useFoot,
       postureAligned,
-      curveDirection: extra?.curveDirection ?? 'NONE',
-      shotHeightMode: extra?.shotHeightMode ?? (targetY < 0.45 ? 'LOW' : targetY > 1.35 ? 'HIGH' : 'MID'),
+      curveDirection: isLowDriven ? 'NONE' : (extra?.curveDirection ?? 'NONE'),
+      shotHeightMode: resolvedHeightMode,
       isOneTouch: Boolean(extra?.isOneTouch),
       timestamp: performance.now(),
     };

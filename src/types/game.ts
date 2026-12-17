@@ -20,6 +20,12 @@ export type PlayerAnimState =
   | 'gkReady'
   | 'gkDiveLeftLow'
   | 'gkDiveRightLow'
+  | 'gkDiveLeftDiagLow'
+  | 'gkDiveRightDiagLow'
+  | 'gkDiveLeftMid'
+  | 'gkDiveRightMid'
+  | 'gkDiveLeftDiagHigh'
+  | 'gkDiveRightDiagHigh'
   | 'gkDiveLeftHigh'
   | 'gkDiveRightHigh'
   | 'gkJumpParry'
@@ -247,6 +253,7 @@ export interface PlayerEntity {
   intentTimer: number;     // remaining hold/wait commitment before re-evaluating
   markingTargetId: string | null; // opponent id currently marked when defending
   visionFovRad: number;    // hidden realistic FOV cone width (radians)
+  gkDiveTargetY?: number;  // predicted ball height timed by GK during active dive
   hasGKCommand?: {
     targetX: number;
     targetZ: number;

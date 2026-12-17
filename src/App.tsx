@@ -627,11 +627,14 @@ export default function App() {
 
   const handleResetMatch = useCallback(() => {
     clearLiveMatchSnapshot();
+    setIsPaused(false);
+    setBookOpen(false);
+    pausedRef.current = false;
     if (simRef.current) {
       simRef.current.resetMatch();
       needsVisualSyncRef.current = true;
       saveLiveMatchSnapshot(simRef.current.exportMatchSnapshot());
-      setHudState(simRef.current.getHUDState(pausedRef.current, simSpeedRef.current));
+      setHudState(simRef.current.getHUDState(false, simSpeedRef.current));
     }
   }, []);
 

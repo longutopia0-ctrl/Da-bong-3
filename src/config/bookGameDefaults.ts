@@ -38,7 +38,7 @@ export const DRIBBLE_NOTES_TEAM_STORAGE_KEYS: Record<TeamId, string> = {
 };
 export const LIVE_MATCH_STORAGE_KEY = 'football_5v5_live_match_v1';
 export const CAMERA_PRESET_STORAGE_KEY = 'football_5v5_camera_v1';
-export const CURRENT_SAVE_VERSION = 3;
+export const CURRENT_SAVE_VERSION = 4;
 export const CURRENT_NOTES_VERSION = 2;
 export const MAX_NOTES_PER_STORE = 48;
 
@@ -236,7 +236,7 @@ export const DEFAULT_BOOKGAME_CONFIG: BookGameConfig = {
     fairPlayRadius: 3.8,
     wallDistance: 5.4,
     wallSize: 2,
-    matchDurationSec: 600,
+    matchDurationSec: 360,
   },
   physics: {
     gravity: 22.0,
@@ -309,7 +309,7 @@ export function migrateSave(raw: unknown): BookGameConfig {
   const obj = raw as Partial<BookGameConfig>;
   const prevVersion = typeof obj.saveVersion === 'number' ? obj.saveVersion : 1;
   const upgradedReferee = { ...DEFAULT_BOOKGAME_CONFIG.referee, ...(obj.referee || {}) };
-  if (prevVersion < 2 && obj.referee?.matchDurationSec === 180) {
+  if ((prevVersion < 2 && obj.referee?.matchDurationSec === 180) || (prevVersion < 4 && obj.referee?.matchDurationSec === 600)) {
     upgradedReferee.matchDurationSec = DEFAULT_BOOKGAME_CONFIG.referee.matchDurationSec;
   }
   const upgradedGK = { ...DEFAULT_BOOKGAME_CONFIG.gkAI, ...(obj.gkAI || {}) };
@@ -1221,12 +1221,12 @@ export const BOOKGAME_DOCUMENTATION: BookGameSectionDoc[] = [
   {
     id: 'gk',
     title: '2. Hành Vi Thủ Môn (2 AI GK)',
-    subtitle: 'Khép góc kín biên, cản bằng chân, bắt bóng chuyền về trong vòng cấm & điều phối CB/MF theo cánh',
+    subtitle: 'Đứng cao vạch vôi, cách cột 1 sải tay, bắt điểm dễ trên quỹ đạo & bay người 5 góc độ L/R tự nhiên',
     rules: [
       {
         code: 'GK-01',
-        title: 'Ưu Tiên Đứng Chắn · Chỉ Bay Góc Xa/Xoáy/Góc A · Lăn Xả & Cản Chân',
-        detail: 'Bóng thẳng trong tầm đứng không bay người lãng phí; chỉ bay khi bóng xoáy hiểm, góc xa hoặc góc chữ A (bay xéo lên góc cao). Bổ sung lăn xả sệt (duỗi thẳng hai tay, cong thân ôm bóng), cản phá bằng chân (gkLegSave) hợp lệ, cùng nhịp hồi chiêu thực tế chống spam bay người.',
+        title: 'Đứng Cao Vạch Vôi · Chỉ Bay Khi Xa/Xoáy · Bay 5 Góc Độ L/R Rơi Chậm',
+        detail: 'GK đứng cao rời vạch vôi (tối đa dâng thu hẹp góc khi đối thủ cầm bóng), giữ trục thẳng chia đôi khung thành với bóng ở cự ly xa và chủ động đón bắt sớm điểm dễ trên quỹ đạo. Khi bóng quá xa tầm chân mới bay người với nhịp độ vừa phải, rơi chậm tự nhiên qua 5 góc độ Trái/Phải (Dưới, Xéo dưới, Ngang, Xéo trên, Cao góc A) và bật nhảy thẳng trên đầu.',
       },
       {
         code: 'GK-02',
@@ -1235,8 +1235,8 @@ export const BOOKGAME_DOCUMENTATION: BookGameSectionDoc[] = [
       },
       {
         code: 'GK-03',
-        title: 'Khép Góc Kín · Lệnh Kèm Chéo Cánh CB/MF · Đọc Tình Huống Chuyền Về 1v1/2v1',
-        detail: 'Chủ động dâng đón bóng chuyền về rút ngắn thời gian; gặp 2 đối thủ thì giữ khoảng cách cản phá, gặp 1 đối thủ thì lăn xả ôm bóng nếu trong tầm hoặc áp sát chặn lối sút & đoán hướng 1v1. Ở góc biên hẹp GK khóa chặt cột gần; khi nguy hiểm chia cánh, GK giữ cánh bóng, cử CB kèm chặt mũi nhọn cánh trống và MF bám sát làm khó người cầm bóng.',
+        title: 'Khép Góc Cách Cột 1 Sải Tay · Lệnh Kèm Chéo Cánh CB/MF · 1v1/2v1',
+        detail: 'Ở góc biên hẹp, GK giữ cự ly cách cột gần ~1 sải tay để không mở toang góc xa, đồng thời dâng nhẹ thu hẹp khung thành. Chủ động dâng đón bóng chuyền về; gặp 2 đối thủ thì giữ cự ly cản phá, gặp 1 đối thủ thì lăn xả ôm bóng nếu trong tầm hoặc áp sát chặn lối sút; khi chia cánh cử CB kèm mũi nhọn cánh trống và MF bám người cầm bóng.',
       },
       {
         code: 'GK-04',
