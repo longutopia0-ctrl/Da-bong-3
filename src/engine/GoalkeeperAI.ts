@@ -768,81 +768,6 @@ function executeGKSaveOrParry(
       gk.lastActionLabel = 'Góc chữ A quá hiểm — GK chạm đầu ngón tay không kịp!';
       return;
     }
-  }
-
-  // Intercept square cross-box passes across penalty area (e.g. 1v2 pass toward cột 2 FW)
-  const isIncomingCrossBoxPass = Boolean(
-    !ball.inGKHandsId &&
-      !ballMovingTowardGoal &&
-      ball.lastTouchTeam &&
-      ball.lastTouchTeam !== gk.team &&
-      ballDistFromGoal > 0.15 &&
-      ballDistFromGoal < BOX_DEPTH + 1.6 &&
-      Math.abs(ball.z) <= BOX_WIDTH * 0.62 &&
-      Math.abs(ball.vz) >= 2.1 &&
-      ballSpeed >= 3.0 &&
-      ballSpeed < 19.5 &&
-      ball.y <= 2.35 * gk.heightScale
-  );
-  if (isIncomingCrossBoxPass) {
-    if (
-      canGKReachBall(gk, ball, half, config.gkAI.handReachMeters) &&
-      isInsideOwnBox(gk.team, ball.x, ball.z, half, ball.radius) &&
-      gk.cooldown <= 0
-    ) {
-      executeGKSaveOrParry(gk, ball, half, config.gkAI, hooks, rng, players);
-      return;
-    }
-    const crossPreview: BallPreviewState = {
-      px: ball.x,
-      py: ball.y,
-      pz: ball.z,
-      vx: ball.vx,
-      vy: ball.vy,
-      vz: ball.vz,
-      spinY: ball.spinY,
-    };
-    let bestCrossCut: { x: number; z: number; t: number; score: number } | null = null;
-    const subDt = 0.03;
-    for (let i = 1; i <= 20; i++) {
-      stepBallPreview(crossPreview, ball.radius, gravity, turfFriction, ballRestitution, subDt);
-      const t = i * subDt;
-      if (!isInsideOwnBox(gk.team, crossPreview.px, crossPreview.pz, half, 0.2)) continue;
-      if (crossPreview.py > 2.25 * gk.heightScale) continue;
-      const dGK = dist2D(gk.x, gk.z, crossPreview.px, crossPreview.pz);
-      let minOppT = 99;
-      for (const e of activeEnemiesEarly) {
-        if (e.id === ball.lastTouchPlayerId) continue;
-        const tOpp = Math.max(0, (dist2D(e.x, e.z, crossPreview.px, crossPreview.pz) - 0.5) / 4.85);
-        if (tOpp < minOppT) minOppT = tOpp;
-      }
-      const tGK = Math.max(0, (dGK - 0.55) / 5.45);
-      if (tGK <= t + 0.10 && tGK <= minOppT + 0.12) {
-        const sc = t + dGK * 0.15;
-        if (!bestCrossCut || sc < bestCrossCut.score) {
-          bestCrossCut = { x: crossPreview.px, z: crossPreview.pz, t, score: sc };
-        }
-      }
-    }
-    if (bestCrossCut) {
-      const cutX = clamp(bestCrossCut.x, minBoxX, maxBoxX);
-      const cutZ = clamp(bestCrossCut.z, -BOX_WIDTH * 0.46, BOX_WIDTH * 0.46);
-      const dCut = dist2D(gk.x, gk.z, cutX, cutZ);
-      if (dCut > 0.08) {
-        const blendCut = 1 - Math.exp(-12.5 * dt);
-        gk.vx += (((cutX - gk.x) / dCut) * 5.45 - gk.vx) * blendCut;
-        gk.vz += (((cutZ - gk.z) / dCut) * 5.45 - gk.vz) * blendCut;
-        gk.x = clamp(gk.x + gk.vx * dt, minBoxX, maxBoxX);
-        gk.z = clamp(gk.z + gk.vz * dt, -BOX_WIDTH * 0.46, BOX_WIDTH * 0.46);
-        gk.animState = 'sprint';
-      } else {
-        gk.animState = 'gkReady';
-      }
-      gk.targetYaw = Math.atan2(ball.x - gk.x, ball.z - gk.z);
-      gk.yaw = moveAngleToward(gk.yaw, gk.targetYaw, 11.0 * dt);
-      gk.lastActionLabel = 'Chuyền ngang cột 2 — GK băng ra bắt ngay!';
-      return;
-    }
   } else if (!isCornerCatchable && !isFriendlyPass && isExtremeFarCorner && edgeStretch && ballSpeed >= 16.0) {
     if (rng() < 0.18) {
       hooks.onShotTouchedByGK(gk.team, false);
@@ -2013,6 +1938,81 @@ export function updateGoalkeeperAI(
       gk.targetYaw = Math.atan2(ownGoalX - gk.x, farPostZ - gk.z);
       gk.yaw = moveAngleToward(gk.yaw, gk.targetYaw, 10.5 * dt);
       gk.lastActionLabel = 'Phạt góc quá cao — GK quay về bọc lót cột 2!';
+      return;
+    }
+  }
+
+  // Intercept square cross-box passes across penalty area (e.g. 1v2 pass toward cột 2 FW)
+  const isIncomingCrossBoxPass = Boolean(
+    !ball.inGKHandsId &&
+      !ballMovingTowardGoal &&
+      ball.lastTouchTeam &&
+      ball.lastTouchTeam !== gk.team &&
+      ballDistFromGoal > 0.15 &&
+      ballDistFromGoal < BOX_DEPTH + 1.6 &&
+      Math.abs(ball.z) <= BOX_WIDTH * 0.62 &&
+      Math.abs(ball.vz) >= 2.1 &&
+      ballSpeed >= 3.0 &&
+      ballSpeed < 19.5 &&
+      ball.y <= 2.35 * gk.heightScale
+  );
+  if (isIncomingCrossBoxPass) {
+    if (
+      canGKReachBall(gk, ball, half, config.gkAI.handReachMeters) &&
+      isInsideOwnBox(gk.team, ball.x, ball.z, half, ball.radius) &&
+      gk.cooldown <= 0
+    ) {
+      executeGKSaveOrParry(gk, ball, half, config.gkAI, hooks, rng, players);
+      return;
+    }
+    const crossPreview: BallPreviewState = {
+      px: ball.x,
+      py: ball.y,
+      pz: ball.z,
+      vx: ball.vx,
+      vy: ball.vy,
+      vz: ball.vz,
+      spinY: ball.spinY,
+    };
+    let bestCrossCut: { x: number; z: number; t: number; score: number } | null = null;
+    const subDt = 0.03;
+    for (let i = 1; i <= 20; i++) {
+      stepBallPreview(crossPreview, ball.radius, gravity, turfFriction, ballRestitution, subDt);
+      const t = i * subDt;
+      if (!isInsideOwnBox(gk.team, crossPreview.px, crossPreview.pz, half, 0.2)) continue;
+      if (crossPreview.py > 2.25 * gk.heightScale) continue;
+      const dGK = dist2D(gk.x, gk.z, crossPreview.px, crossPreview.pz);
+      let minOppT = 99;
+      for (const e of activeEnemiesEarly) {
+        if (e.id === ball.lastTouchPlayerId) continue;
+        const tOpp = Math.max(0, (dist2D(e.x, e.z, crossPreview.px, crossPreview.pz) - 0.5) / 4.85);
+        if (tOpp < minOppT) minOppT = tOpp;
+      }
+      const tGK = Math.max(0, (dGK - 0.55) / 5.45);
+      if (tGK <= t + 0.02 && tGK <= minOppT + 0.12) {
+        const sc = dGK * 0.65 + t * 0.25;
+        if (!bestCrossCut || sc < bestCrossCut.score) {
+          bestCrossCut = { x: crossPreview.px, z: crossPreview.pz, t, score: sc };
+        }
+      }
+    }
+    if (bestCrossCut) {
+      const cutX = clamp(bestCrossCut.x, minBoxX, maxBoxX);
+      const cutZ = clamp(bestCrossCut.z, -BOX_WIDTH * 0.46, BOX_WIDTH * 0.46);
+      const dCut = dist2D(gk.x, gk.z, cutX, cutZ);
+      if (dCut > 0.08) {
+        const blendCut = 1 - Math.exp(-12.5 * dt);
+        gk.vx += (((cutX - gk.x) / dCut) * 5.45 - gk.vx) * blendCut;
+        gk.vz += (((cutZ - gk.z) / dCut) * 5.45 - gk.vz) * blendCut;
+        gk.x = clamp(gk.x + gk.vx * dt, minBoxX, maxBoxX);
+        gk.z = clamp(gk.z + gk.vz * dt, -BOX_WIDTH * 0.46, BOX_WIDTH * 0.46);
+        gk.animState = 'sprint';
+      } else {
+        gk.animState = 'gkReady';
+      }
+      gk.targetYaw = Math.atan2(ball.x - gk.x, ball.z - gk.z);
+      gk.yaw = moveAngleToward(gk.yaw, gk.targetYaw, 11.0 * dt);
+      gk.lastActionLabel = 'Chuyền ngang cột 2 — GK băng ra bắt ngay!';
       return;
     }
   }

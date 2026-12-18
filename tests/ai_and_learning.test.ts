@@ -8136,11 +8136,17 @@ describe('v0.30.0 HUD cleanup, unified leg power, smart throw-in, body/arm physi
     // 1. CB prioritizes friendly incoming pass instead of running away to mark opposing FW
     {
       const players = spawnRosterPlayers(145, () => 0.5);
+      const homeGK = players.find((p) => p.id === 'home_GK')!;
+      const awayGK = players.find((p) => p.id === 'away_GK')!;
       const homeCB = players.find((p) => p.id === 'home_CB')!;
       const homeMF = players.find((p) => p.id === 'home_MF')!;
       const awayFWR = players.find((p) => p.id === 'away_FW_R')!;
       parkUnusedPlayers(players, [homeCB.id, homeMF.id, awayFWR.id]);
 
+      homeGK.x = -HALF_L + 1.2;
+      homeGK.z = 0;
+      awayGK.x = HALF_L - 1.2;
+      awayGK.z = 0;
       homeCB.x = -HALF_L + 7.2;
       homeCB.z = 0.4;
       homeMF.x = -2.0;
@@ -8163,7 +8169,9 @@ describe('v0.30.0 HUD cleanup, unified leg power, smart throw-in, body/arm physi
       expect(pressers.has(homeCB.id)).toBe(true);
 
       const { hooks } = createHooks();
-      updateOutfieldAI(homeCB, players, passToCB, 1, 12.0, DEFAULT_BOOKGAME_CONFIG, new LearningNotesStore([]), createRuntime(), 1 / 60, true, hooks, () => 0.5);
+      for (let f = 0; f < 3; f++) {
+        updateOutfieldAI(homeCB, players, passToCB, 1, 12.0 + f / 60, DEFAULT_BOOKGAME_CONFIG, new LearningNotesStore([]), createRuntime(), 1 / 60, true, hooks, () => 0.5);
+      }
       // CB steps toward the ball (+X, +Z), NOT running backward toward awayFWR (-X, -Z)
       expect(homeCB.vx).toBeGreaterThan(0.5);
       expect(homeCB.lastActionLabel).toContain('đón');
@@ -8172,12 +8180,18 @@ describe('v0.30.0 HUD cleanup, unified leg power, smart throw-in, body/arm physi
     // 2. CB 1v2 counter when MF has not recovered: retreats goal-side screening shot and stops at penalty box line
     {
       const players = spawnRosterPlayers(145, () => 0.5);
+      const homeGK = players.find((p) => p.id === 'home_GK')!;
+      const awayGK = players.find((p) => p.id === 'away_GK')!;
       const homeCB = players.find((p) => p.id === 'home_CB')!;
       const homeMF = players.find((p) => p.id === 'home_MF')!;
       const awayFWR = players.find((p) => p.id === 'away_FW_R')!;
       const awayFWL = players.find((p) => p.id === 'away_FW_L')!;
       parkUnusedPlayers(players, [homeCB.id, homeMF.id, awayFWR.id, awayFWL.id]);
 
+      homeGK.x = -HALF_L + 1.2;
+      homeGK.z = 0;
+      awayGK.x = HALF_L - 1.2;
+      awayGK.z = 0;
       homeMF.x = 6.5; // MF stuck upfield
       homeMF.z = 1.5;
       awayFWR.x = -HALF_L + 6.4; // Carrier right outside penalty box
@@ -8212,12 +8226,18 @@ describe('v0.30.0 HUD cleanup, unified leg power, smart throw-in, body/arm physi
     // 3. Distance-to-ball recognition: nearest teammate (CB/MF) contests open ball when opponent is far; drops back when opponent is clearly closer
     {
       const players = spawnRosterPlayers(145, () => 0.5);
+      const homeGK = players.find((p) => p.id === 'home_GK')!;
+      const awayGK = players.find((p) => p.id === 'away_GK')!;
       const homeCB = players.find((p) => p.id === 'home_CB')!;
       const homeMF = players.find((p) => p.id === 'home_MF')!;
       const awayFWR = players.find((p) => p.id === 'away_FW_R')!;
       const awayFWL = players.find((p) => p.id === 'away_FW_L')!;
       parkUnusedPlayers(players, [homeCB.id, homeMF.id, awayFWR.id, awayFWL.id]);
 
+      homeGK.x = -HALF_L + 1.2;
+      homeGK.z = 0;
+      awayGK.x = HALF_L - 1.2;
+      awayGK.z = 0;
       // 3a. Open loose ball in own 1/4 zone: CB at 2.8m, MF at 6.5m, nearest enemy at 5.5m -> CB selected & sprints to win ball
       homeCB.x = -HALF_L + 6.5;
       homeCB.z = 0.2;

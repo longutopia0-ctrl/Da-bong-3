@@ -2754,7 +2754,7 @@ export function computeCB1v2DelayTarget(
   const footShadeX = footThreat ? footThreat.strongFootShadeX * 0.70 : 0;
   const footShadeZ = footThreat ? footThreat.strongFootShadeZ * 0.70 : 0;
 
-  if (carrierDistFromOwn > BOX_DEPTH + 0.25) {
+  if (carrierDistFromOwn > BOX_DEPTH) {
     const rawX = tx + (gx / gLen) * delayGap + footShadeX;
     const rawFromOwn = (rawX - ownGoalX) * dir;
     const stoppedAtBoxEdge = rawFromOwn <= boxHoldFromOwn + 0.12;

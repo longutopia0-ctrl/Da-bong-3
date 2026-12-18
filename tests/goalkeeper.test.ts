@@ -13,6 +13,7 @@ import {
 } from '../src/engine/GoalkeeperAI';
 import { applyPlayerGravity, stepBallPhysics } from '../src/engine/BallPhysics';
 import { createInitialBall, createInitialReferee, spawnRosterPlayers } from '../src/engine/MatchSnapshot';
+import { dist2D } from '../src/engine/mathUtils';
 import { handleActiveActionTimer } from '../src/engine/OutfieldAI';
 
 function makeGKHooks(): GKHooks {
@@ -1961,8 +1962,11 @@ describe('GoalkeeperAI', () => {
     sqPass.lastTouchTeam = 'away';
     sqPass.lastTouchPlayerId = awayFWR.id;
     sqPass.passTargetId = awayFWL.id;
-    updateGoalkeeperAI(gk, players, sqPass, 1, DEFAULT_BOOKGAME_CONFIG, 1 / 60, makeGKHooks(), () => 0.5);
-    expect(gk.vz).toBeLessThan(-1.5);
+    for (let f = 0; f < 10; f++) {
+      updateGoalkeeperAI(gk, players, sqPass, 1, DEFAULT_BOOKGAME_CONFIG, 1 / 60, makeGKHooks(), () => 0.5);
+    }
+    expect(gk.vx).toBeGreaterThan(1.5);
+    expect(gk.x).toBeGreaterThan(-HALF_L + 2.65);
     expect(gk.lastActionLabel).toContain('cột 2');
   });
 });
