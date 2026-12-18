@@ -66,7 +66,9 @@ describe('GoalkeeperAI', () => {
     tryGKSaveOrParry(gk, highBall, 1, DEFAULT_BOOKGAME_CONFIG.gkAI, highHooks, () => 0.5);
 
     expect(highBall.inGKHandsId).toBeNull();
-    expect(highBall.vx).toBeGreaterThan(0);
+    expect(highBall.vx).toBeLessThan(0);
+    expect(highBall.vy).toBeGreaterThan(4.5);
+    expect(gk.lastActionLabel).toContain('sau biên khung thành');
     expect(highHooks.onShotTouchedByGK).toHaveBeenCalledWith('home', false);
 
     // 2. Low rocket faster than parryPowerThreshold
@@ -210,19 +212,44 @@ describe('GoalkeeperAI', () => {
       e.z = -6.0;
     });
 
-    // 1. Overpowered rocket with clear sight & safe teammate on +Z flank -> parry toward safe teammate
+    // 1a. Overpowered rocket punches hard & wide to sideline (never rebounding into central danger)
     const rocket = createInitialBall();
     rocket.x = gk.x + 0.30;
     rocket.y = 0.72;
     rocket.z = 0.05;
     rocket.vx = -(DEFAULT_BOOKGAME_CONFIG.gkAI.parryPowerThreshold + 8.0);
-    const safeHooks = makeGKHooks();
-    tryGKSaveOrParry(gk, rocket, 1, DEFAULT_BOOKGAME_CONFIG.gkAI, safeHooks, () => 0.9, players);
+    const rocketHooks = makeGKHooks();
+    tryGKSaveOrParry(gk, rocket, 1, DEFAULT_BOOKGAME_CONFIG.gkAI, rocketHooks, () => 0.9, players);
 
     expect(rocket.inGKHandsId).toBeNull();
-    expect(rocket.vx).toBeGreaterThan(0);
-    expect(rocket.vz).toBeGreaterThan(0); // Deflected toward cb at z = +6.2
-    expect(gk.lastActionLabel).toContain('đồng đội an toàn');
+    expect(Math.abs(rocket.vz)).toBeGreaterThan(Math.abs(rocket.vx));
+    expect(gk.lastActionLabel).toContain('biên');
+
+    // 1b. Realistic medium-hard uncontested shot (<= 15.5 m/s) in arm-comfort zone with safe open wide-wing CB -> parry toward CB
+    gk.cooldown = 0;
+    gk.y = 0;
+    gk.animState = 'gkReady';
+    const wingParryBall = createInitialBall();
+    wingParryBall.x = gk.x + 0.30;
+    wingParryBall.y = 0.86;
+    wingParryBall.z = 0.38;
+    wingParryBall.vx = -15.0;
+    wingParryBall.spinY = 3.2;
+    const safeHooks = makeGKHooks();
+    tryGKSaveOrParry(
+      gk,
+      wingParryBall,
+      1,
+      { ...DEFAULT_BOOKGAME_CONFIG.gkAI, parryPowerThreshold: 13.0 },
+      safeHooks,
+      () => 0.9,
+      players
+    );
+
+    expect(wingParryBall.inGKHandsId).toBeNull();
+    expect(wingParryBall.vx).toBeGreaterThan(0);
+    expect(wingParryBall.vz).toBeGreaterThan(0); // Deflected toward open wide-wing cb at z = +6.2
+    expect(gk.lastActionLabel).toContain('đồng đội ổn');
 
     // 2. Dangerous close enemy crashing inside < 1.5m -> parries straight wide to sideline (|vz| > |vx|)
     gk.cooldown = 0;
@@ -1187,7 +1214,9 @@ describe('GoalkeeperAI', () => {
     topABall.inGKHandsId = null;
     const hooksParry = makeGKHooks();
     tryGKSaveOrParry(gk, topABall, 1, DEFAULT_BOOKGAME_CONFIG.gkAI, hooksParry, () => 0.72, players);
-    expect(topABall.vx).toBeGreaterThan(0);
+    expect(topABall.vx).toBeLessThan(0);
+    expect(topABall.vy).toBeGreaterThan(4.5);
+    expect(gk.lastActionLabel).toContain('sau biên khung thành');
     expect(hooksParry.onShotTouchedByGK).toHaveBeenCalledWith('home', false);
   });
 
@@ -1682,8 +1711,8 @@ describe('GoalkeeperAI', () => {
     spinHard.spinY = 4.2;
     tryGKSaveOrParry(gk, spinHard, 1, DEFAULT_BOOKGAME_CONFIG.gkAI, makeGKHooks(), () => 0.02, players);
     expect(spinHard.inGKHandsId).toBeNull();
-    expect(spinHard.vx).toBeGreaterThan(0);
-    expect(gk.lastActionLabel).toContain('ói bóng');
+    expect(Math.abs(spinHard.vz)).toBeGreaterThan(Math.abs(spinHard.vx));
+    expect(gk.lastActionLabel).toContain('biên ngoài');
 
     resetGK(gk, -HALF_L + 1.4, 0, Math.PI / 2);
     const spinHardClean = createInitialBall();
@@ -1815,6 +1844,126 @@ describe('GoalkeeperAI', () => {
       expect(dGK.vx * dir).toBeGreaterThan(0.5);
       expect((dGK.x - ownGoalX) * dir).toBeGreaterThan(1.55);
     }
+  });
+
+  it('v0.31.0: hugs reachable corner crosses into chest even under crowded box pressure, punches only above max hug height, and watches cột 2 in 1v2 when MF is behind', () => {
+    const players = spawnRosterPlayers(DEFAULT_BOOKGAME_CONFIG.outfieldAI.visionFovDeg, () => 0.5);
+    const gk = players.find((p) => p.team === 'home' && p.role === 'GK')!;
+    const cb = players.find((p) => p.team === 'home' && p.role === 'CB')!;
+    const mf = players.find((p) => p.team === 'home' && p.role === 'MF')!;
+    const awayFWR = players.find((p) => p.team === 'away' && p.role === 'FW_R')!;
+    const awayFWL = players.find((p) => p.team === 'away' && p.role === 'FW_L')!;
+    const parkFar = (keep: string[]) => {
+      for (const pl of players) {
+        if (!keep.includes(pl.id)) {
+          pl.x = 12.0;
+          pl.z = 8.5;
+          pl.vx = 0;
+          pl.vz = 0;
+          pl.animState = 'idle';
+        }
+      }
+    };
+
+    // 1. Crowded reachable corner cross (y = 1.65m, |z| = 1.95m, enemy FW at 1.1m) -> GK hugs into chest (ôm vào lòng), NOT punching out!
+    parkFar([gk.id, awayFWR.id]);
+    gk.x = -HALF_L + 1.5;
+    gk.y = 0;
+    gk.z = 1.85;
+    gk.yaw = Math.PI / 2;
+    gk.cooldown = 0;
+    gk.animState = 'gkReady';
+    awayFWR.x = gk.x + 0.95;
+    awayFWR.z = gk.z + 0.25;
+
+    const hugCross = createInitialBall();
+    hugCross.x = gk.x + 0.16;
+    hugCross.y = 1.65;
+    hugCross.z = 1.95;
+    hugCross.vx = -0.5;
+    hugCross.vz = -11.5;
+    hugCross.vy = 0.2;
+    hugCross.cornerCrossTimer = 2.0;
+    hugCross.cornerOriginZ = 10.5;
+    hugCross.cornerAttackTeam = 'away';
+
+    const hugHooks = makeGKHooks();
+    tryGKSaveOrParry(gk, hugCross, 1, DEFAULT_BOOKGAME_CONFIG.gkAI, hugHooks, () => 0.5, players);
+    expect(hugCross.inGKHandsId).toBe(gk.id);
+    expect(hugHooks.onShotTouchedByGK).toHaveBeenCalledWith('home', true);
+    expect(gk.lastActionLabel).toContain('ôm gọn');
+
+    // 2. Genuinely too-high corner cross above max hug height (y = 2.68m during jump peak) -> GK punches/tips out
+    gk.cooldown = 0;
+    gk.y = 0.12;
+    gk.animState = 'gkJumpParry';
+    gk.actionDuration = 0.68;
+    gk.actionTimer = 0.45;
+    const tooHighCross = createInitialBall();
+    tooHighCross.x = gk.x + 0.16;
+    tooHighCross.y = 2.68;
+    tooHighCross.z = 1.95;
+    tooHighCross.vx = -0.6;
+    tooHighCross.vz = -8.5;
+    tooHighCross.vy = 0.4;
+    tooHighCross.cornerCrossTimer = 2.0;
+    tooHighCross.cornerOriginZ = 10.5;
+    tooHighCross.cornerAttackTeam = 'away';
+
+    const highHooks = makeGKHooks();
+    tryGKSaveOrParry(gk, tooHighCross, 1, DEFAULT_BOOKGAME_CONFIG.gkAI, highHooks, () => 0.5, players);
+    expect(tooHighCross.inGKHandsId).toBeNull();
+    expect(highHooks.onShotTouchedByGK).toHaveBeenCalledWith('home', false);
+
+    // 3. 1v2 counter with MF still upfield -> GK steps up lightly (~1.95–2.75m), keeps shot reaction distance, shades toward cột 2 FW, and intercepts cross-box passes
+    parkFar([gk.id, cb.id, mf.id, awayFWR.id, awayFWL.id]);
+    gk.x = -HALF_L + 1.4;
+    gk.y = 0;
+    gk.z = 0;
+    gk.vx = 0;
+    gk.vz = 0;
+    gk.cooldown = 0;
+    gk.diveCooldown = 0;
+    gk.actionTimer = 0;
+    gk.animState = 'gkReady';
+    cb.x = -HALF_L + 6.4;
+    cb.z = 1.2;
+    mf.x = 5.5;
+    mf.z = 1.0;
+    awayFWR.x = -HALF_L + 8.0;
+    awayFWR.z = 1.6;
+    awayFWL.x = -HALF_L + 6.8;
+    awayFWL.z = -3.4;
+
+    const ball1v2 = createInitialBall();
+    ball1v2.x = awayFWR.x - 0.25;
+    ball1v2.y = 0.13;
+    ball1v2.z = awayFWR.z;
+    ball1v2.lastTouchTeam = 'away';
+    ball1v2.lastTouchPlayerId = awayFWR.id;
+
+    for (let f = 0; f < 35; f++) {
+      updateGoalkeeperAI(gk, players, ball1v2, 1, DEFAULT_BOOKGAME_CONFIG, 1 / 60, makeGKHooks(), () => 0.5);
+    }
+    const gkDepth = gk.x - -HALF_L;
+    expect(gkDepth).toBeGreaterThanOrEqual(1.85);
+    expect(gkDepth).toBeLessThanOrEqual(2.85);
+    expect(dist2D(gk.x, gk.z, awayFWR.x, awayFWR.z)).toBeGreaterThan(3.4);
+    expect(gk.lastActionLabel).toContain('cột 2');
+
+    // Square pass across box toward cột 2 -> GK immediately sprints to intercept!
+    const sqPass = createInitialBall();
+    sqPass.x = -HALF_L + 3.2;
+    sqPass.y = 0.13;
+    sqPass.z = 1.6;
+    sqPass.vx = -0.4;
+    sqPass.vz = -7.5;
+    sqPass.lastTouchTeam = 'away';
+    sqPass.lastTouchPlayerId = awayFWR.id;
+    sqPass.passTargetId = awayFWL.id;
+    updateGoalkeeperAI(gk, players, sqPass, 1, DEFAULT_BOOKGAME_CONFIG, 1 / 60, makeGKHooks(), () => 0.5);
+    expect(gk.vz).toBeLessThan(-1.5);
+    expect(gk.lastActionLabel).toContain('cột 2');
   });
 });
 

@@ -87,6 +87,10 @@ export interface AIShotNote {
   failCount: number;
   failStreak: number;
   styleStats?: Partial<Record<ShotStyle, StyleOutcomeStat>>;
+  skillXp?: number;
+  emaSuccessRate?: number;
+  powerBias?: number;
+  angleSafetyBias?: number;
   lastUpdatedAt: number;
 }
 
@@ -122,6 +126,10 @@ export interface AIPassNote {
   failCount: number;
   failStreak: number;
   styleStats?: Partial<Record<PassStyle, StyleOutcomeStat>>;
+  skillXp?: number;
+  emaSuccessRate?: number;
+  powerBias?: number;
+  leadBias?: number;
   lastUpdatedAt: number;
 }
 
@@ -154,6 +162,36 @@ export interface AIDribbleNote {
   failCount: number;
   failStreak: number;
   styleStats?: Partial<Record<DribbleStyle, StyleOutcomeStat>>;
+  skillXp?: number;
+  emaSuccessRate?: number;
+  lastUpdatedAt: number;
+}
+
+export type GKSkillCategory =
+  | 'SAVE_NEAR_LOW'
+  | 'SAVE_FAR_CURVE'
+  | 'SAVE_HIGH_TOP_A'
+  | 'CLOSE_1V1'
+  | 'DISTRIBUTE_SHORT'
+  | 'DISTRIBUTE_LONG';
+
+export interface GKSkillNote {
+  version?: number;
+  situationKey: GKSkillCategory;
+  situationLabel: string;
+  status: ShotNoteStatus;
+  points: number;
+  skillXp: number;
+  emaSuccessRate: number;
+  rushAggressionBias: number;
+  curveReadGain: number;
+  dangerZoneBias: number;
+  distPowerBias: number;
+  lastReason: string;
+  lessonNote: string;
+  successCount: number;
+  failCount: number;
+  failStreak: number;
   lastUpdatedAt: number;
 }
 
@@ -276,6 +314,10 @@ export interface PlayerEntity {
     untilSec: number;
   } | null;
   isEjected?: boolean;
+  legPowerPct?: number;    // 0..100 unified leg power (pass & shoot for outfield; pass-only for GK)
+  legPowerTimer?: number;  // > 0 while overhead 4-color mini leg-power bar is visible
+  armContactLeft?: number; // 0..1 arm tuck intensity on left side when close to other players
+  armContactRight?: number;// 0..1 arm tuck intensity on right side when close to other players
   lastActionLabel: string;
 }
 

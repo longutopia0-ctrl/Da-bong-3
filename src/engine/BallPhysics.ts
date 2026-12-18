@@ -80,18 +80,19 @@ export function computeBallisticLoftPass(
   const safeG = clamp(Number.isFinite(gravity) ? gravity : 22.0, 12, 35);
   const safeStartY = clamp(Number.isFinite(startY) ? startY : 0.13, 0.08, 1.8);
   const d = clamp(dist, 2.0, 32.0);
-  const targetPeak = clamp(
-    Math.max(minApex, safeStartY + 1.55, 2.05 + d * 0.082 + (isThrough ? 0.14 : 0)),
-    2.15,
-    3.95
-  );
+  const targetPeak = isThrough
+    ? clamp(Math.max(safeStartY + 1.35, 2.26 + d * 0.016), 2.26, 2.46)
+    : clamp(Math.max(minApex, safeStartY + 1.80, 2.54 + d * 0.026), 2.54, 3.35);
   const landingY = 0.28;
   const tUp = Math.sqrt(Math.max(0.05, (2 * (targetPeak - safeStartY)) / safeG));
   const tDown = Math.sqrt(Math.max(0.05, (2 * Math.max(0.35, targetPeak - landingY)) / safeG));
   const flightTime = tUp + tDown;
   const vy = Math.sqrt(Math.max(2.0, 2 * safeG * Math.max(0.45, targetPeak - safeStartY)));
   const dragDenom = Math.max(0.08, 1 - Math.exp(-AIR_DRAG_RATE * flightTime));
-  const speed = clamp((d * AIR_DRAG_RATE) / dragDenom, 4.2, 22.5);
+  const rawSpeed = (d * AIR_DRAG_RATE) / dragDenom;
+  const speed = isThrough
+    ? clamp(rawSpeed * 1.0, 6.4, 23.8)
+    : clamp(rawSpeed * 0.94, 4.2, 20.5);
   const tier: ShotPowerTier = d < 7.0 ? 'LIGHT' : d < 13.5 ? 'MEDIUM' : 'HIGH';
   return { speed, vy, peakY: targetPeak, flightTime, tier };
 }

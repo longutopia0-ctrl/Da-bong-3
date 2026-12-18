@@ -80,6 +80,7 @@ export interface PassTargetEval {
   score: number;
   loft: boolean;
   loftVy?: number;
+  spinY?: number;
   isThrough: boolean;
   passStyle: PassStyle;
   speed: number;
@@ -419,7 +420,7 @@ export function evaluatePassArrivalAndIntercept(
     const ballYAtSeg = ballistic
       ? startY + ballistic.vy * tAtSeg - 0.5 * gravity * tAtSeg * tAtSeg
       : startY;
-    const headClearHeight = 2.08 * e.heightScale;
+    const headClearHeight = (isThrough ? 1.86 : 2.08) * e.heightScale;
 
     if (seg.t > 0.04 && seg.t < 0.98) {
       const clearsHeadMidFlight =
@@ -773,16 +774,45 @@ export function selectTeamPressers(
   );
   const ownGoalXPress = -dir * HALF_L;
   const ballBeyondCBQuarter = (ball.x - ownGoalXPress) * dir > HALF_L * 0.5 + 1.0;
+  let nearestOppBallDist = 99;
+  for (const e of players) {
+    if (e.team === team || e.role === 'GK' || e.isEjected || e.stumbleTimer > 0) continue;
+    nearestOppBallDist = Math.min(nearestOppBallDist, dist2D(e.x, e.z, ball.x, ball.z));
+  }
+  const enemyControlsNearBallGlobal = !ball.inGKHandsId && nearestOppBallDist < 1.38 && ballSpeed < 6.0;
+  const ballIsOpenOrUnclaimed = !enemyControlsNearBallGlobal && nearestOppBallDist >= 2.1;
+
   candidates = candidates
     .map((cand) => {
       let d = dist2D(cand.x, cand.z, ball.x, ball.z);
-      // CB stays disciplined in own 1/4 pitch: never abandons zone/attackers to press upfield
-      if (cand.role === 'CB' && (ballBeyondCBQuarter || oppFWInOwnHalf) && d >= 2.6) {
+      const friendlyPassToCand = Boolean(
+        !ball.inGKHandsId &&
+          ball.lastTouchTeam === team &&
+          ball.lastTouchPlayerId !== cand.id &&
+          (ball.passTargetId === cand.id || (!ball.passTargetId && !ballBeyondCBQuarter && d <= 9.5))
+      );
+      const cbShouldContestOpenBall = Boolean(
+        cand.role === 'CB' &&
+          !ballBeyondCBQuarter &&
+          ballIsOpenOrUnclaimed &&
+          (d <= nearestOppBallDist + 0.55 || nearestOppBallDist >= 3.0)
+      );
+      // CB stays disciplined in own 1/4 pitch unless receiving a friendly pass or clearly winning an open ball in own zone
+      if (
+        cand.role === 'CB' &&
+        !friendlyPassToCand &&
+        !cbShouldContestOpenBall &&
+        (ballBeyondCBQuarter || oppFWInOwnHalf) &&
+        d >= 2.6
+      ) {
         d += 9.5;
       }
-      return { cand, d };
+      return { cand, d, friendlyPassToCand };
     })
-    .filter(({ cand, d }) => !(cand.role === 'CB' && hasNonCB && ballBeyondCBQuarter && d >= 2.6))
+    .filter(
+      ({ cand, d, friendlyPassToCand }) =>
+        !(cand.role === 'CB' && hasNonCB && ballBeyondCBQuarter && d >= 2.6 && !(friendlyPassToCand && ball.passTargetId === cand.id))
+    )
     .sort((a, c) => a.d - c.d)
     .map(({ cand }) => cand);
 
@@ -823,7 +853,10 @@ export function computeCalibratedPassSpeed(
 
   if (isLoft) {
     const loftScale = medBase / 13.0;
-    const loftSpeed = clamp((7.6 + d * 0.33 + (isThrough ? 0.4 : 0)) * loftScale, 6.2, highBase * 0.96);
+    const rawLoft = (7.6 + d * 0.33) * loftScale;
+    const loftSpeed = isThrough
+      ? clamp(rawLoft * 1.12, 6.4, highBase * 0.99)
+      : clamp(rawLoft * 0.92, 5.6, highBase * 0.88);
     const loftTier: ShotPowerTier = d < 7.0 ? 'LIGHT' : d < 13.5 ? 'MEDIUM' : 'HIGH';
     return { speed: loftSpeed, tier: loftTier };
   }
@@ -831,22 +864,30 @@ export function computeCalibratedPassSpeed(
   if (d < 7.0) {
     const pressTrim = nearestEnemyDist < 2.2 ? 0.25 : 0;
     const arrivalTail = clamp(2.0 + d * 0.11, 2.0, 2.8);
-    const raw = d * turfDecay + arrivalTail - pressTrim;
-    const speed = clamp(raw * (lightBase / 7.5), lightBase * 0.70, lightBase * 1.24);
-    return { speed, tier: 'LIGHT' };
+    const raw = d * turfDecay + arrivalTail - pressTrim + (isThrough ? 1.15 : 0);
+    const speed = clamp(raw * (lightBase / 7.5), lightBase * 0.70, isThrough ? medBase * 1.12 : lightBase * 1.24);
+    return { speed, tier: isThrough ? 'MEDIUM' : 'LIGHT' };
   }
 
   if (d < 13.5) {
     const zipAdj = laneOpen < 0.62 ? 0.75 : mateSpace > 4.2 ? -0.45 : 0;
     const arrivalTail = clamp(2.8 + (d - 7.0) * 0.12, 2.8, 3.7);
-    const raw = d * turfDecay + arrivalTail + zipAdj + (isThrough ? 0.45 : 0);
-    const speed = clamp(raw * (medBase / 13.0), Math.max(lightBase * 1.18, medBase * 0.74), medBase * 1.24);
-    return { speed, tier: 'MEDIUM' };
+    const raw = d * turfDecay + arrivalTail + zipAdj + (isThrough ? 1.45 : 0);
+    const speed = clamp(
+      raw * (medBase / 13.0),
+      Math.max(lightBase * 1.18, medBase * 0.74),
+      isThrough ? medBase * 1.38 : medBase * 1.24
+    );
+    return { speed, tier: isThrough && raw > medBase * 1.08 ? 'HIGH' : 'MEDIUM' };
   }
 
   const arrivalTail = clamp(3.6 + (d - 13.5) * 0.08, 3.6, 4.5);
-  const raw = d * turfDecay + arrivalTail + (isThrough ? 0.4 : 0);
-  const speed = clamp(raw * (highBase / 18.8), Math.max(medBase * 1.16, highBase * 0.82), highBase * 1.18);
+  const raw = d * turfDecay + arrivalTail + (isThrough ? 1.55 : 0);
+  const speed = clamp(
+    raw * (highBase / 18.8),
+    Math.max(medBase * 1.16, highBase * 0.82),
+    isThrough ? highBase * 1.26 : highBase * 1.18
+  );
   return { speed, tier: 'HIGH' };
 }
 
@@ -1172,8 +1213,14 @@ export function evaluateBestShotStyle(
       styleProb += speedRangeFit + topACornerFit + screenedRisk;
     }
 
-    // Empirical Bayesian styleStats calibration + note memory (without blindly overriding physics)
+    // Empirical Bayesian styleStats calibration + note memory + Skill XP EMA & light UCB1 exploration
     if (existingNote) {
+      let totalStyleObs = 0;
+      if (existingNote.styleStats) {
+        for (const sVal of Object.values(existingNote.styleStats)) {
+          if (sVal) totalStyleObs += sVal.successCount + sVal.failCount;
+        }
+      }
       const stat = existingNote.styleStats?.[style];
       if (stat) {
         const total = stat.successCount + stat.failCount;
@@ -1181,16 +1228,23 @@ export function evaluateBestShotStyle(
           const empRate = (stat.successCount + 0.6) / (total + 1.8);
           const trust = clamp(total / 4, 0.35, 1.0);
           styleProb += clamp((empRate - 0.33) * 0.44 * trust, -0.18, 0.20);
+          if (total < 4 && totalStyleObs >= 2) {
+            styleProb += 0.035 * Math.sqrt(Math.log(Math.max(2, totalStyleObs)) / total);
+          }
         }
       }
 
       if (existingNote.activeStyle === style) {
+        const emaAdj =
+          typeof existingNote.emaSuccessRate === 'number'
+            ? (existingNote.emaSuccessRate - 0.5) * 0.08
+            : 0;
         if (noteExp >= 4 && existingNote.failStreak === 0) {
-          styleProb += 0.18 + Math.min(0.14, (noteExp - 4) * 0.02);
+          styleProb += 0.18 + Math.min(0.14, (noteExp - 4) * 0.02) + emaAdj;
         } else if (noteExp > 0 && existingNote.failStreak === 0) {
-          styleProb += 0.12 + noteExp * 0.02;
+          styleProb += 0.12 + noteExp * 0.02 + emaAdj;
         } else if (existingNote.failStreak === 0) {
-          styleProb += 0.03;
+          styleProb += 0.03 + emaAdj;
         }
       } else if (existingNote.avoidStyles.includes(style)) {
         const fails = existingNote.styleStats?.[style]?.failCount ?? 1;
@@ -1681,25 +1735,27 @@ export function findBestPassTarget(
     const directSit = classifyPassSituation(directDist, directLane, nearestEnemyDist, directFwdGain);
     const basePassNote = notes.getPassNote(directSit.key);
 
-    // Build momentum-aligned through-ball coordinate if mate can run onto open space
-    let throughAimX = clamp(aimXBase + dir * 2.0, -HALF_L + 1.45, HALF_L - 1.45);
+    const baseLeadBias = basePassNote?.leadBias ?? 0;
+
+    // Build momentum-aligned through-ball coordinate ahead of runner's stride (never stationary at feet)
+    let throughAimX = clamp(aimXBase + dir * (2.55 + baseLeadBias), -HALF_L + 1.45, HALF_L - 1.45);
     let throughAimZ = aimZBase;
     let hasMomentumThrough = false;
     {
-      const leadDist = clamp(2.1 + runSpd * 0.42, 2.2, 3.6);
+      const leadDist = clamp(2.45 + runSpd * 0.48 + baseLeadBias, 2.05, 4.65);
       let leadDirX = dir;
       let leadDirZ = 0;
-      if (runSpd > 0.85) {
+      if (runSpd > 0.75) {
         const vxUnit = m.vx / runSpd;
         const vzUnit = m.vz / runSpd;
-        const bx = vxUnit * 0.68 + dir * 0.32;
-        const bz = vzUnit * 0.72;
+        const bx = vxUnit * 0.74 + dir * 0.26;
+        const bz = vzUnit * 0.74;
         const bLen = Math.max(0.1, Math.hypot(bx, bz));
         leadDirX = bx / bLen;
         leadDirZ = bz / bLen;
-        if (leadDirX * dir < 0.25) {
-          leadDirX = dir * 0.72;
-          leadDirZ = clamp(bz, -0.68, 0.68);
+        if (leadDirX * dir < 0.28) {
+          leadDirX = dir * 0.76;
+          leadDirZ = clamp(bz, -0.65, 0.65);
         }
       }
       let candX = clamp(m.x + leadDirX * leadDist, -HALF_L + 1.55, HALF_L - 1.55);
@@ -1707,9 +1763,9 @@ export function findBestPassTarget(
       if (oppGK && dist2D(candX, candZ, oppGK.x, oppGK.z) < 3.0) {
         candX = clamp(candX - dir * 1.35, -HALF_L + 1.55, HALF_L - 1.55);
       }
-      if ((candX - p.x) * dir > 1.2 && dist2D(p.x, p.z, candX, candZ) <= 26.5) {
+      if ((candX - p.x) * dir > 1.3 && dist2D(p.x, p.z, candX, candZ) <= 26.5) {
         const throughSpace = minDistToPlayers(candX, candZ, enemies, true);
-        if (throughSpace >= Math.max(1.55, mateSpace + 0.10) || (mateSpace >= 2.15 && throughSpace >= 1.45)) {
+        if (throughSpace >= Math.max(1.5, mateSpace + 0.08) || (mateSpace >= 2.05 && throughSpace >= 1.42)) {
           throughAimX = clamp(candX, -HALF_L + 1.45, HALF_L - 1.45);
           throughAimZ = clamp(candZ, -HALF_W + 1.35, HALF_W - 1.35);
           hasMomentumThrough = true;
@@ -1781,6 +1837,7 @@ export function findBestPassTarget(
       style: PassStyle;
       loft: boolean;
       loftVy?: number;
+      spinY?: number;
       isThrough: boolean;
       speed: number;
       tier: ShotPowerTier;
@@ -1804,6 +1861,7 @@ export function findBestPassTarget(
       let cAimZ = aimZBase;
       let cLoft = false;
       let cLoftVy: number | undefined;
+      let cSpinY = 0;
       let cIsThrough = false;
       let cSpeed = directGroundCal.speed;
       let cTier: ShotPowerTier = directGroundCal.tier;
@@ -1858,6 +1916,7 @@ export function findBestPassTarget(
         cAimX = throughAimX;
         cAimZ = throughAimZ;
         cIsThrough = true;
+        cSpinY = 0; // Straight, fast flat trajectory through the gap
         const tgDist = dist2D(p.x, p.z, cAimX, cAimZ);
         if (tgDist > 26.5 || (cAimX - p.x) * dir <= 0.8) continue;
         const tgLane = evaluatePassLane(p.x, p.z, cAimX, cAimZ, enemies);
@@ -1894,6 +1953,27 @@ export function findBestPassTarget(
         cSpeed = loftPlan.speed;
         cLoftVy = loftPlan.vy;
         cTier = loftPlan.tier;
+        if (cIsThrough) {
+          // Subtle curve spin around closest defender toward runner's stride
+          const dxL = cAimX - p.x;
+          const dzL = cAimZ - p.z;
+          const ux = dxL / Math.max(0.1, lobDist);
+          const uz = dzL / Math.max(0.1, lobDist);
+          const perpX = -uz;
+          const perpZ = ux;
+          let curveSign = (m.vx * perpX + m.vz * perpZ) >= 0 ? 1 : -1;
+          let bestBlockerDist = 99;
+          for (const e of enemies) {
+            if (e.role === 'GK') continue;
+            const seg = pointToSegmentDist(e.x, e.z, p.x, p.z, cAimX, cAimZ);
+            if (seg.t > 0.15 && seg.t < 0.85 && seg.dist < bestBlockerDist) {
+              bestBlockerDist = seg.dist;
+              const side = (e.x - p.x) * perpX + (e.z - p.z) * perpZ;
+              if (Math.abs(side) > 0.12) curveSign = side > 0 ? -1 : 1;
+            }
+          }
+          cSpinY = curveSign * clamp(0.92 + lobDist * 0.036, 0.92, 1.52);
+        }
         cLabel = cIsThrough ? 'Chọc khe bổng!' : 'Chuyền bổng vượt tuyến';
       } else if (style === 'SQUARE_CROSS') {
         if (
@@ -2024,27 +2104,40 @@ export function findBestPassTarget(
         if (carrierInOwnThird && cSafety.passSafetyProb >= 0.65) situationFit += 0.08;
       }
 
-      // Empirical LearningNotesStore calibration (Bayesian styleStats win rate + active/avoid preference)
+      // Empirical LearningNotesStore calibration (Bayesian styleStats win rate + EMA + light UCB1 + active/avoid)
       let noteScoreAdj = 0;
       if (cardNote) {
+        let totalPassObs = 0;
+        if (cardNote.styleStats) {
+          for (const st of Object.values(cardNote.styleStats)) {
+            if (st) totalPassObs += st.successCount + st.failCount;
+          }
+        }
         const stat = cardNote.styleStats?.[style];
         const ok = stat?.successCount ?? 0;
         const fail = stat?.failCount ?? 0;
         if (ok + fail > 0) {
           const empRate = (ok + 1.5) / (ok + fail + 3.0);
           noteScoreAdj += (empRate - 0.5) * 0.44;
+          if (ok + fail < 4 && totalPassObs >= 2) {
+            noteScoreAdj += 0.03 * Math.sqrt(Math.log(Math.max(2, totalPassObs)) / (ok + fail));
+          }
         }
+        const emaShift =
+          typeof cardNote.emaSuccessRate === 'number'
+            ? (cardNote.emaSuccessRate - 0.5) * 0.08
+            : 0;
         if (cardNote.activeStyle === style) {
           noteScoreAdj +=
-            cardNote.failStreak === 0
+            (cardNote.failStreak === 0
               ? 0.24 + cardNote.points * 0.028
               : cardNote.points > 0
                 ? 0.06
-                : 0.02;
+                : 0.02) + emaShift;
         } else if (cardNote.avoidStyles.includes(style)) {
           noteScoreAdj -= 0.44;
         } else if (cardNote.points >= 4 && cardNote.failStreak === 0) {
-          noteScoreAdj += 0.06;
+          noteScoreAdj += 0.06 + emaShift * 0.5;
         }
       }
 
@@ -2096,6 +2189,7 @@ export function findBestPassTarget(
           style,
           loft: cLoft,
           loftVy: cLoftVy,
+          spinY: cSpinY,
           isThrough: cIsThrough,
           speed: cSpeed,
           tier: cTier,
@@ -2129,7 +2223,9 @@ export function findBestPassTarget(
     const passNote = bestCard.note;
     const label = bestCard.label;
 
-    const calibratedSpeedMult = passNote ? (passNote.speedAdjustMult ?? 1) : 1;
+    const calibratedSpeedMult = passNote
+      ? clamp((passNote.speedAdjustMult ?? 1) + (passNote.powerBias ?? 0), 0.84, 1.18)
+      : 1;
     const effectiveSpeed = effectiveLoft
       ? clamp(bestCard.speed * clamp(calibratedSpeedMult, 0.90, 1.12), 4.2, 22.5)
       : clamp(bestCard.speed * calibratedSpeedMult, 4.8, 24.5);
@@ -2206,6 +2302,7 @@ export function findBestPassTarget(
         score,
         loft: effectiveLoft,
         ...(effectiveLoftVy !== undefined ? { loftVy: effectiveLoftVy } : {}),
+        ...(bestCard.spinY ? { spinY: bestCard.spinY } : {}),
         isThrough: effectiveIsThrough,
         passStyle: effectivePassStyle,
         speed: effectiveSpeed,
@@ -2396,15 +2493,19 @@ export function evaluateBestDribbleVector(
 
     let noteAdj = 0;
     if (note) {
+      const emaShift =
+        typeof note.emaSuccessRate === 'number'
+          ? (note.emaSuccessRate - 0.5) * 0.08
+          : 0;
       if (note.points > 0 && note.failStreak === 0) {
         noteAdj +=
           note.activeStyle === candidateStyle
-            ? 0.15 + note.points * 0.055
+            ? 0.15 + note.points * 0.055 + emaShift
             : note.avoidStyles.includes(candidateStyle)
               ? -0.06
               : Math.min(0.06, note.points * 0.015);
       } else if (note.failStreak > 0 || note.points <= 0) {
-        if (note.activeStyle === candidateStyle) noteAdj += 0.06;
+        if (note.activeStyle === candidateStyle) noteAdj += 0.06 + emaShift * 0.5;
         else if (note.avoidStyles.includes(candidateStyle)) noteAdj -= 0.28;
         else noteAdj -= 0.08;
       }
@@ -2636,6 +2737,44 @@ function computePassLaneScreenSlot(
   };
 }
 
+export function computeCB1v2DelayTarget(
+  tx: number,
+  tz: number,
+  ownGoalX: number,
+  dir: number,
+  cbQuarterMinFromOpp: number,
+  footThreat: ReturnType<typeof evaluateEnemyBodyAndFootThreat> | null
+): { x: number; z: number; stoppedAtBoxEdge: boolean } {
+  const gx = ownGoalX - tx;
+  const gz = 0 - tz;
+  const gLen = Math.max(0.1, Math.hypot(gx, gz));
+  const carrierDistFromOwn = (tx - ownGoalX) * dir;
+  const boxHoldFromOwn = BOX_DEPTH - 0.15;
+  const delayGap = clamp(0.88 + Math.max(0, carrierDistFromOwn - (BOX_DEPTH + 1.5)) * 0.08, 0.88, 1.38);
+  const footShadeX = footThreat ? footThreat.strongFootShadeX * 0.70 : 0;
+  const footShadeZ = footThreat ? footThreat.strongFootShadeZ * 0.70 : 0;
+
+  if (carrierDistFromOwn > BOX_DEPTH + 0.25) {
+    const rawX = tx + (gx / gLen) * delayGap + footShadeX;
+    const rawFromOwn = (rawX - ownGoalX) * dir;
+    const stoppedAtBoxEdge = rawFromOwn <= boxHoldFromOwn + 0.12;
+    const targetX = clampFromOwn(dir, rawX, boxHoldFromOwn, cbQuarterMinFromOpp);
+    const rayZ = tz * (boxHoldFromOwn / Math.max(BOX_DEPTH, carrierDistFromOwn));
+    const targetZ = stoppedAtBoxEdge
+      ? clamp(rayZ + (footThreat ? footThreat.strongFootShadeZ * 0.45 : 0), -BOX_WIDTH * 0.49, BOX_WIDTH * 0.49)
+      : clamp(tz + (gz / gLen) * delayGap + footShadeZ, -BOX_WIDTH * 0.49, BOX_WIDTH * 0.49);
+    return { x: targetX, z: targetZ, stoppedAtBoxEdge };
+  }
+
+  // Carrier already inside penalty box: step up tight inside box to block shot
+  const insideGap = 0.76;
+  return {
+    x: clampFromOwn(dir, tx + (gx / gLen) * insideGap + footShadeX, 2.0, cbQuarterMinFromOpp),
+    z: clamp(tz + (gz / gLen) * insideGap + footShadeZ, -BOX_WIDTH * 0.49, BOX_WIDTH * 0.49),
+    stoppedAtBoxEdge: false,
+  };
+}
+
 export function getDefensiveMarkingTarget(
   p: PlayerEntity,
   players: readonly PlayerEntity[],
@@ -2692,12 +2831,26 @@ export function getDefensiveMarkingTarget(
     const backToGKFace = { x: p.x + dir * 4.5, z: tz * 0.55 + ball.z * 0.45 };
 
     const cbQuarterMinFromOpp = HALF_L * 1.5;
+    if (!confidentEngage) {
+      const slot1v2 = computeCB1v2DelayTarget(tx, tz, ownGoalX, dir, cbQuarterMinFromOpp, footThreat);
+      return {
+        x: slot1v2.x,
+        z: slot1v2.z,
+        urgent: dist2D(tx, tz, ownGoalX, 0) < 20.5,
+        jockey: dist2D(p.x, p.z, tx, tz) < 2.2,
+        faceTarget: backToGKFace,
+        label: slot1v2.stoppedAtBoxEdge
+          ? 'CB dừng vạch vòng cấm che góc sút đối thủ (1v2)'
+          : 'CB vừa thủ vừa lùi áp sát che khoảng sút (1v2)',
+      };
+    }
+
     if (carrierFacingGoalDanger && footThreat) {
       // Attacker with ball faces our goal -> close in tightly & shade preferred foot strictly goal-side (never pulled to touchline)
       const gx = ownGoalX - tx;
       const gz = 0 - tz;
       const gLen = Math.max(0.1, Math.hypot(gx, gz));
-      const engageGap = confidentEngage ? 0.62 : 0.78;
+      const engageGap = 0.62;
       const footShadeX = footThreat.strongFootShadeX * 0.75;
       const footShadeZ = footThreat.strongFootShadeZ * 0.75;
       return {
@@ -2714,7 +2867,7 @@ export function getDefensiveMarkingTarget(
     }
 
     // Tight goal-side marking inside own 1/4 pitch (defending toward home goal, never drifting to touchline)
-    const cushionGap = confidentEngage ? 0.78 : 0.96;
+    const cushionGap = 0.78;
     const diagPos = computeDiagonalGoalSideMark(tx, tz, ownGoalX, dir, cushionGap);
     return {
       x: clampFromOwn(dir, diagPos.x, 2.0, cbQuarterMinFromOpp),
@@ -2722,9 +2875,7 @@ export function getDefensiveMarkingTarget(
       urgent: dist2D(tx, tz, ownGoalX, 0) < 20.5,
       jockey: dist2D(p.x, p.z, tx, tz) < 2.2,
       faceTarget: backToGKFace,
-      label: confidentEngage
-        ? 'CB kèm sát hướng nhà (1/4 sân, lưng về GK)'
-        : 'CB kèm chặt bọc lót hướng nhà (1v2)',
+      label: 'CB kèm sát hướng nhà (1/4 sân, lưng về GK)',
     };
   }
 

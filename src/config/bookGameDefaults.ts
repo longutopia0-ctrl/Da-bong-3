@@ -7,6 +7,8 @@ import {
   CameraPreset,
   DribbleStyle,
   DribbleStyleCatalogEntry,
+  GKSkillCategory,
+  GKSkillNote,
   LiveMatchSnapshot,
   PassStyle,
   PassStyleCatalogEntry,
@@ -36,10 +38,30 @@ export const DRIBBLE_NOTES_TEAM_STORAGE_KEYS: Record<TeamId, string> = {
   home: 'football_5v5_dribble_notes_home_v2',
   away: 'football_5v5_dribble_notes_away_v2',
 };
+export const GK_NOTES_TEAM_STORAGE_KEYS: Record<TeamId, string> = {
+  home: 'football_5v5_gk_notes_home_v1',
+  away: 'football_5v5_gk_notes_away_v1',
+};
+export const GK_SKILL_LABELS: Record<GKSkillCategory, string> = {
+  SAVE_NEAR_LOW: 'Bắt & đẩy bóng sệt góc gần',
+  SAVE_FAR_CURVE: 'Đọc cú sút xoáy & góc xa',
+  SAVE_HIGH_TOP_A: 'Cản phá bóng bổng góc chữ A',
+  CLOSE_1V1: 'Băng ra khép góc đối mặt 1v1',
+  DISTRIBUTE_SHORT: 'Phát/ném bóng ngắn an toàn',
+  DISTRIBUTE_LONG: 'Phát bóng dài phản công',
+};
+export const GK_SKILL_CATALOG: { category: GKSkillCategory; title: string; role: string }[] = [
+  { category: 'SAVE_NEAR_LOW', title: '1. Phản xạ tầm thấp góc gần', role: 'Đọc sút sệt căng & đẩy bóng ra biên an toàn' },
+  { category: 'SAVE_FAR_CURVE', title: '2. Đọc quỹ đạo xoáy góc xa', role: 'Tự tăng độ nhạy đọc spin cứa lòng qua từng pha' },
+  { category: 'SAVE_HIGH_TOP_A', title: '3. Cản phá bổng góc chữ A', role: 'Đoán trước đỉnh bóng bổng & đẩy vọt qua xà' },
+  { category: 'CLOSE_1V1', title: '4. Đối mặt băng ra 1v1', role: 'Tối ưu cự ly lao ra khép góc tiền đạo thoát xuống' },
+  { category: 'DISTRIBUTE_SHORT', title: '5. Phát bóng ngắn triển khai', role: 'Ném sệt/bổng tầm gần giúp đội nhà giữ bóng chắc' },
+  { category: 'DISTRIBUTE_LONG', title: '6. Phát bóng dài vượt tuyến', role: 'Chỉnh lực phát dài mở cơ hội phản công nhanh' },
+];
 export const LIVE_MATCH_STORAGE_KEY = 'football_5v5_live_match_v1';
 export const CAMERA_PRESET_STORAGE_KEY = 'football_5v5_camera_v1';
 export const CURRENT_SAVE_VERSION = 4;
-export const CURRENT_NOTES_VERSION = 2;
+export const CURRENT_NOTES_VERSION = 3;
 export const MAX_NOTES_PER_STORE = 48;
 
 export const SHOT_STYLE_LABELS: Record<ShotStyle, string> = {
@@ -639,16 +661,19 @@ function loadNotesFromStorage<
   }
 }
 
-function saveNotesToStorage<T extends { points?: number; lastUpdatedAt?: number }>(
-  storageKey: string,
-  notes: T[]
-): void {
+function saveNotesToStorage<
+  T extends { points?: number; skillXp?: number; emaSuccessRate?: number; lastUpdatedAt?: number }
+>(storageKey: string, notes: T[]): void {
   try {
     const trimmed =
       notes.length > MAX_NOTES_PER_STORE
         ? notes
             .slice()
-            .sort((a, b) => (b.points ?? 0) - (a.points ?? 0) || (b.lastUpdatedAt ?? 0) - (a.lastUpdatedAt ?? 0))
+            .sort((a, b) => {
+              const scoreA = (a.points ?? 0) * 12 + (a.skillXp ?? 0) * 0.4 + (a.emaSuccessRate ?? 0.5) * 15;
+              const scoreB = (b.points ?? 0) * 12 + (b.skillXp ?? 0) * 0.4 + (b.emaSuccessRate ?? 0.5) * 15;
+              return scoreB - scoreA || (b.lastUpdatedAt ?? 0) - (a.lastUpdatedAt ?? 0);
+            })
             .slice(0, MAX_NOTES_PER_STORE)
         : notes;
     localStorage.setItem(storageKey, JSON.stringify(trimmed));
@@ -948,6 +973,18 @@ export function normalizeShotNote(
 
   const situationLabel = canonical.label;
 
+  const rawSkillXp = toFiniteNumber(item.skillXp);
+  const skillXp = rawSkillXp !== null ? Math.max(0, Math.round(rawSkillXp)) : successCount * 10 + failCount * 3;
+  const rawEma = toFiniteNumber(item.emaSuccessRate);
+  const emaSuccessRate =
+    rawEma !== null
+      ? clampRange(rawEma, 0.05, 0.99)
+      : clampRange((successCount + 1) / (successCount + failCount + 2), 0.05, 0.99);
+  const rawPowerBias = toFiniteNumber(item.powerBias);
+  const powerBias = rawPowerBias !== null ? clampRange(rawPowerBias, -0.12, 0.12) : 0;
+  const rawAngleBias = toFiniteNumber(item.angleSafetyBias);
+  const angleSafetyBias = rawAngleBias !== null ? clampRange(rawAngleBias, -0.14, 0.14) : 0;
+
   return {
     note: {
       version: CURRENT_NOTES_VERSION,
@@ -961,6 +998,10 @@ export function normalizeShotNote(
       successCount,
       failCount,
       failStreak,
+      skillXp,
+      emaSuccessRate,
+      powerBias,
+      angleSafetyBias,
       ...(rawStats.stats ? { styleStats: rawStats.stats } : {}),
       lastUpdatedAt,
     },
@@ -1087,6 +1128,14 @@ function normalizeLessonNote<TStyle extends string>(
       ? `Áp dụng ${styleLabels[activeStyle]} (${points}/10đ)`
       : toCleanString(item.lessonNote);
 
+  const rawSkillXp = toFiniteNumber(item.skillXp);
+  const skillXp = rawSkillXp !== null ? Math.max(0, Math.round(rawSkillXp)) : successCount * 10 + failCount * 3;
+  const rawEma = toFiniteNumber(item.emaSuccessRate);
+  const emaSuccessRate =
+    rawEma !== null
+      ? clampRange(rawEma, 0.05, 0.99)
+      : clampRange((successCount + 1) / (successCount + failCount + 2), 0.05, 0.99);
+
   return {
     note: {
       version: CURRENT_NOTES_VERSION,
@@ -1101,8 +1150,27 @@ function normalizeLessonNote<TStyle extends string>(
       successCount,
       failCount,
       failStreak,
+      skillXp,
+      emaSuccessRate,
       ...(rawStats.stats ? { styleStats: rawStats.stats } : {}),
       lastUpdatedAt,
+    } as {
+      version: number;
+      situationKey: string;
+      situationLabel: string;
+      status: 'ACTIVE' | 'AVOID_FAILED';
+      activeStyle: TStyle;
+      avoidStyles: TStyle[];
+      points: number;
+      lastReason: string;
+      lessonNote: string;
+      successCount: number;
+      failCount: number;
+      failStreak: number;
+      skillXp: number;
+      emaSuccessRate: number;
+      styleStats?: Partial<Record<TStyle, StyleOutcomeStat>>;
+      lastUpdatedAt: number;
     },
     migrated,
   };
@@ -1119,11 +1187,17 @@ export function normalizePassNote(
   const speedAdjustMult = rawMult !== null ? clampRange(rawMult, 0.84, 1.18) : 1;
   const multRepaired =
     item.speedAdjustMult !== undefined && (rawMult === null || speedAdjustMult !== item.speedAdjustMult);
+  const rawPowerBias = toFiniteNumber(item.powerBias);
+  const powerBias = rawPowerBias !== null ? clampRange(rawPowerBias, -0.14, 0.14) : 0;
+  const rawLeadBias = toFiniteNumber(item.leadBias);
+  const leadBias = rawLeadBias !== null ? clampRange(rawLeadBias, -0.40, 0.55) : 0;
 
   return {
     note: {
       ...base.note,
       speedAdjustMult,
+      powerBias,
+      leadBias,
     },
     migrated: base.migrated || multRepaired,
   };
@@ -1168,6 +1242,92 @@ export function saveDribbleNotes(notes: AIDribbleNote[], team: TeamId = 'home'):
     .map((n) => (n && typeof n === 'object' ? normalizeDribbleNote(n as unknown as Record<string, unknown>, CURRENT_NOTES_VERSION)?.note : null))
     .filter((n): n is AIDribbleNote => Boolean(n));
   saveNotesToStorage(DRIBBLE_NOTES_TEAM_STORAGE_KEYS[team], normalized);
+}
+
+const VALID_GK_CATEGORIES: GKSkillCategory[] = [
+  'SAVE_NEAR_LOW',
+  'SAVE_FAR_CURVE',
+  'SAVE_HIGH_TOP_A',
+  'CLOSE_1V1',
+  'DISTRIBUTE_SHORT',
+  'DISTRIBUTE_LONG',
+];
+
+export function normalizeGKSkillNote(
+  item: Record<string, unknown>
+): { note: GKSkillNote; migrated: boolean } | null {
+  const rawCat = toCleanString(item.situationKey) as GKSkillCategory;
+  if (!VALID_GK_CATEGORIES.includes(rawCat)) return null;
+  const successCount = toNonNegInt(item.successCount, 0);
+  const failCount = toNonNegInt(item.failCount, 0);
+  const failStreak = toNonNegInt(item.failStreak, 0);
+  const points = clampRange(Math.round(toFiniteNumber(item.points) ?? successCount * 2), 0, 10);
+  const skillXp = Math.max(0, Math.round(toFiniteNumber(item.skillXp) ?? successCount * 10 + failCount * 3));
+  const emaSuccessRate = clampRange(
+    toFiniteNumber(item.emaSuccessRate) ?? (successCount + 1) / (successCount + failCount + 2),
+    0.05,
+    0.99
+  );
+  const rushAggressionBias = clampRange(toFiniteNumber(item.rushAggressionBias) ?? 0, -0.95, 1.15);
+  const curveReadGain = clampRange(toFiniteNumber(item.curveReadGain) ?? 1.0, 0.85, 1.32);
+  const dangerZoneBias = clampRange(toFiniteNumber(item.dangerZoneBias) ?? 0, -0.25, 0.25);
+  const distPowerBias = clampRange(toFiniteNumber(item.distPowerBias) ?? 0, -0.10, 0.12);
+  const status = item.status === 'AVOID_FAILED' || (points === 0 && failStreak > 0) ? 'AVOID_FAILED' : 'ACTIVE';
+  const lastUpdatedAt = toFiniteNumber(item.lastUpdatedAt) ?? Date.now();
+  return {
+    note: {
+      version: CURRENT_NOTES_VERSION,
+      situationKey: rawCat,
+      situationLabel: GK_SKILL_LABELS[rawCat],
+      status,
+      points,
+      skillXp,
+      emaSuccessRate,
+      rushAggressionBias,
+      curveReadGain,
+      dangerZoneBias,
+      distPowerBias,
+      lastReason: toCleanString(item.lastReason),
+      lessonNote: toCleanString(item.lessonNote),
+      successCount,
+      failCount,
+      failStreak,
+      lastUpdatedAt,
+    },
+    migrated: toFiniteNumber(item.version) !== CURRENT_NOTES_VERSION,
+  };
+}
+
+export function loadGKNotes(team: TeamId = 'home'): GKSkillNote[] {
+  try {
+    const raw = localStorage.getItem(GK_NOTES_TEAM_STORAGE_KEYS[team]);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const map = new Map<GKSkillCategory, GKSkillNote>();
+    for (const item of parsed) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const res = normalizeGKSkillNote(item as Record<string, unknown>);
+      if (res) map.set(res.note.situationKey, res.note);
+    }
+    return Array.from(map.values()).sort((a, b) => b.skillXp - a.skillXp || b.lastUpdatedAt - a.lastUpdatedAt);
+  } catch {
+    return [];
+  }
+}
+
+export function saveGKNotes(notes: GKSkillNote[], team: TeamId = 'home'): void {
+  try {
+    const dedup = new Map<GKSkillCategory, GKSkillNote>();
+    for (const n of notes) {
+      if (!n || typeof n !== 'object') continue;
+      const res = normalizeGKSkillNote(n as unknown as Record<string, unknown>);
+      if (res) dedup.set(res.note.situationKey, res.note);
+    }
+    localStorage.setItem(GK_NOTES_TEAM_STORAGE_KEYS[team], JSON.stringify(Array.from(dedup.values())));
+  } catch {
+    // Ignore storage quota errors
+  }
 }
 
 export const BOOKGAME_DOCUMENTATION: BookGameSectionDoc[] = [

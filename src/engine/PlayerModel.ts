@@ -19,6 +19,8 @@ export interface ArticulatedPlayerRig {
   staminaHolder?: THREE.Group;
   staminaBarMesh?: THREE.Mesh;
   staminaUniform?: { value: number };
+  legPowerHolder?: THREE.Group;
+  legPowerUniform?: { value: number };
   cardIndicator?: THREE.Mesh;
   stridePhase: number;
   smoothedSpeed: number;
@@ -217,6 +219,62 @@ export function createPlayerRig(opts: {
   staminaHolder.visible = !isGK && !isRef;
   root.add(staminaHolder);
 
+  // Mini 4-color overhead leg-power bar (White, Yellow, Green, Red) — visible ONLY during pass/shoot
+  const legPowerHolder = new THREE.Group();
+  const legPowerUniform = { value: 0.0 };
+  const legPowerGeo = new THREE.PlaneGeometry(0.92, 0.13);
+  const legPowerMat = new THREE.ShaderMaterial({
+    uniforms: {
+      uPower: legPowerUniform,
+    },
+    vertexShader: `
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: `
+      uniform float uPower;
+      varying vec2 vUv;
+      void main() {
+        // Outer dark border frame
+        float bx = step(0.03, vUv.x) * (1.0 - step(0.97, vUv.x));
+        float by = step(0.14, vUv.y) * (1.0 - step(0.86, vUv.y));
+        if (bx * by < 0.5) {
+          gl_FragColor = vec4(0.04, 0.07, 0.14, 0.92);
+          return;
+        }
+        float x = clamp((vUv.x - 0.03) / 0.94, 0.0, 1.0);
+        // Subtle 4-tube dividers at 0.25, 0.55, 0.80
+        if (abs(x - 0.25) < 0.013 || abs(x - 0.55) < 0.013 || abs(x - 0.80) < 0.013) {
+          gl_FragColor = vec4(0.04, 0.07, 0.14, 0.95);
+          return;
+        }
+        vec3 segCol = x < 0.25
+          ? vec3(0.97, 0.98, 0.99)   // White (Light)
+          : x < 0.55
+            ? vec3(0.98, 0.80, 0.08) // Yellow (Medium-Low)
+            : x < 0.80
+              ? vec3(0.13, 0.77, 0.37) // Green (Medium-High)
+              : vec3(0.94, 0.27, 0.27); // Red (Max Power)
+        if (x <= clamp(uPower, 0.0, 1.0)) {
+          gl_FragColor = vec4(segCol, 0.98);
+        } else {
+          gl_FragColor = vec4(segCol * 0.18 + vec3(0.05, 0.08, 0.12), 0.72);
+        }
+      }
+    `,
+    transparent: true,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+  });
+  const legPowerMesh = new THREE.Mesh(legPowerGeo, legPowerMat);
+  legPowerHolder.add(legPowerMesh);
+  legPowerHolder.position.set(0, 2.22 * heightScale, 0);
+  legPowerHolder.visible = false;
+  root.add(legPowerHolder);
+
   // Pelvis / Shorts (hip height 0.86 when standing)
   const pelvis = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.24, 0.26), shortsMat);
   pelvis.position.set(0, 0.86, 0);
@@ -382,6 +440,8 @@ export function createPlayerRig(opts: {
     staminaHolder,
     staminaBarMesh,
     staminaUniform,
+    legPowerHolder,
+    legPowerUniform,
     cardIndicator,
     stridePhase: Math.random() * Math.PI * 2,
     smoothedSpeed: 0,
@@ -404,7 +464,8 @@ function dampAngle(current: number, target: number, factor: number): number {
 export function updatePlayerRigAnimation(
   rig: ArticulatedPlayerRig,
   entity: PlayerEntity,
-  dt: number
+  dt: number,
+  cameraYaw = 0
 ) {
   const safeDt = Math.min(Math.max(dt, 0.001), 0.12);
   const speed = Math.hypot(entity.vx, entity.vz);
@@ -443,6 +504,18 @@ export function updatePlayerRigAnimation(
     if (showStaminaRing) {
       rig.staminaHolder.rotation.y = -rig.root.rotation.y;
       rig.staminaUniform.value = THREE.MathUtils.clamp(entity.stamina / 100, 0, 1);
+    }
+  }
+
+  if (rig.legPowerHolder && rig.legPowerUniform) {
+    const legTimer = entity.legPowerTimer ?? 0;
+    const legPct = entity.legPowerPct ?? 0;
+    const showLegBar = entity.number > 0 && !entity.isEjected && legTimer > 0 && legPct > 0;
+    rig.legPowerHolder.visible = showLegBar;
+    if (showLegBar) {
+      rig.legPowerHolder.position.y = Math.max(0, entity.y) + 2.22 * entity.heightScale;
+      rig.legPowerHolder.rotation.y = cameraYaw - rig.root.rotation.y;
+      rig.legPowerUniform.value = THREE.MathUtils.clamp(legPct / 100, 0, 1);
     }
   }
 
@@ -922,6 +995,22 @@ export function updatePlayerRigAnimation(
   rig.rightHip.rotation.z = dampAngle(rig.rightHip.rotation.z, rHipZ, lerpT);
   rig.leftKnee.rotation.x = dampAngle(rig.leftKnee.rotation.x, lKneeX, lerpT);
   rig.rightKnee.rotation.x = dampAngle(rig.rightKnee.rotation.x, rKneeX, lerpT);
+
+  // Anti-arm-clipping contact tuck when rubbing shoulders with another player
+  const contactL = THREE.MathUtils.clamp(entity.armContactLeft ?? 0, 0, 1);
+  const contactR = THREE.MathUtils.clamp(entity.armContactRight ?? 0, 0, 1);
+  if (!isGKDivePose && entity.animState !== 'gkFall') {
+    if (contactL > 0.05) {
+      lShoZ = THREE.MathUtils.lerp(lShoZ, 0.06, contactL * 0.85);
+      lShoX = THREE.MathUtils.lerp(lShoX, -0.35, contactL * 0.65);
+      lElbX = Math.min(lElbX, -1.05 * contactL - 0.35);
+    }
+    if (contactR > 0.05) {
+      rShoZ = THREE.MathUtils.lerp(rShoZ, -0.06, contactR * 0.85);
+      rShoX = THREE.MathUtils.lerp(rShoX, -0.35, contactR * 0.65);
+      rElbX = Math.min(rElbX, -1.05 * contactR - 0.35);
+    }
+  }
 
   rig.leftShoulder.rotation.x = dampAngle(rig.leftShoulder.rotation.x, lShoX, lerpT);
   rig.rightShoulder.rotation.x = dampAngle(rig.rightShoulder.rotation.x, rShoX, lerpT);

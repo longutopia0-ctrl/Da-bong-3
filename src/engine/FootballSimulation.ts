@@ -4,6 +4,8 @@ import {
   AIShotNote,
   BallEntity,
   BookGameConfig,
+  GKSkillCategory,
+  GKSkillNote,
   HeaderMode,
   LiveMatchSnapshot,
   MatchHUDState,
@@ -68,6 +70,7 @@ import {
 import { minDistToPlayers } from './mathUtils';
 import {
   GKHooks,
+  classifyGKShotCategory,
   findSafeGKDistributionPlan,
   tryGKSaveOrParry,
   updateGoalkeeperAI,
@@ -89,6 +92,8 @@ export interface TeamNotesConfig {
   onPassNotesChange?: (notes: AIPassNote[]) => void;
   dribbleNotes?: AIDribbleNote[];
   onDribbleNotesChange?: (notes: AIDribbleNote[]) => void;
+  gkNotes?: GKSkillNote[];
+  onGKNotesChange?: (notes: GKSkillNote[]) => void;
 }
 
 export interface TeamNotesBindings {
@@ -184,7 +189,6 @@ export function evaluateThrowInPlan(
         takerEnemyDist
       );
 
-      // Card B: Ballistic loft over front presser / sideline trap when ground line is congested
       let useLoft = false;
       let chosenStyle: PassStyle = groundStyle;
       let chosenSpeed = groundSpeed;
@@ -192,8 +196,61 @@ export function evaluateThrowInPlan(
       let chosenArrival = groundArrival;
       let chosenSafety = groundSafety;
 
-      if (m.role !== 'GK' && d >= 4.2) {
-        const loft = computeBallisticLoftPass(gravity, ballStartY, d, forwardGain >= 2.5, 2.05);
+      const groundBlocked =
+        laneOpen < 0.58 ||
+        groundArrival.frontBlockerClose ||
+        groundArrival.frontMarkedBeforeLine ||
+        groundArrival.incomingSideMarked ||
+        groundArrival.minInterceptMargin < 0.12 ||
+        groundArrival.enemyWinsLandingRace;
+
+      if (m.role === 'GK') {
+        const gkNear = d < 10.5 && !groundBlocked;
+        if (gkNear) {
+          useLoft = false;
+          chosenStyle = 'BACK_SHIELD_PASS';
+          chosenSpeed = Math.max(groundSpeed, config.physics.highPassSpeed * 0.86);
+          chosenVy = 0.25;
+        } else {
+          const gkLoft = computeBallisticLoftPass(gravity, ballStartY, d, false, 2.35);
+          useLoft = true;
+          chosenStyle = 'LONG_DIRECT';
+          chosenSpeed = gkLoft.speed;
+          chosenVy = gkLoft.vy;
+        }
+        chosenArrival = evaluatePassArrivalAndIntercept(
+          taker,
+          m,
+          allEnemies,
+          aimX,
+          aimZ,
+          chosenSpeed,
+          useLoft,
+          ballStartY,
+          gravity,
+          false
+        );
+        chosenSafety = evaluatePassSafetyAndContext(
+          taker,
+          m,
+          players,
+          half,
+          aimX,
+          aimZ,
+          chosenArrival,
+          takerEnemyDist
+        );
+      } else if (groundBlocked && d >= 4.0) {
+        // Only loft when ground passing lane is blocked by opponents
+        const intoBoxHeader =
+          (dir * HALF_L - aimX) * dir <= BOX_DEPTH + 2.0 && Math.abs(aimZ) <= BOX_WIDTH * 0.58;
+        const loft = computeBallisticLoftPass(
+          gravity,
+          ballStartY,
+          d,
+          !intoBoxHeader && forwardGain >= 2.5,
+          intoBoxHeader ? 2.45 : 2.35
+        );
         const loftArrival = evaluatePassArrivalAndIntercept(
           taker,
           m,
@@ -204,7 +261,7 @@ export function evaluateThrowInPlan(
           true,
           ballStartY,
           gravity,
-          true
+          !intoBoxHeader && forwardGain >= 2.5
         );
         const loftSafety = evaluatePassSafetyAndContext(
           taker,
@@ -216,19 +273,9 @@ export function evaluateThrowInPlan(
           loftArrival,
           takerEnemyDist
         );
-        const groundScore = groundArrival.catchSuccessProb * 0.56 + groundSafety.passSafetyProb * 0.44;
-        const loftScore = loftArrival.catchSuccessProb * 0.56 + loftSafety.passSafetyProb * 0.44;
-        const groundBlocked =
-          laneOpen < 0.56 ||
-          groundArrival.frontBlockerClose ||
-          groundArrival.frontMarkedBeforeLine ||
-          groundArrival.incomingSideMarked;
-        if (
-          (groundBlocked && !loftArrival.frontBlockerClose && loftScore > groundScore + 0.03) ||
-          loftArrival.catchSuccessProb > groundArrival.catchSuccessProb + 0.14
-        ) {
+        if (!loftArrival.frontBlockerClose && loftArrival.catchSuccessProb >= (intoBoxHeader ? 0.24 : 0.42)) {
           useLoft = true;
-          chosenStyle = d >= 13.0 && !isCornerArea ? 'LONG_DIRECT' : 'THROUGH_LOB';
+          chosenStyle = intoBoxHeader || forwardGain >= 2.5 ? 'THROUGH_LOB' : 'LONG_DIRECT';
           chosenSpeed = loft.speed;
           chosenVy = loft.vy;
           chosenArrival = loftArrival;
@@ -236,16 +283,25 @@ export function evaluateThrowInPlan(
         }
       }
 
+      const intoBoxHeaderReady =
+        m.role !== 'GK' &&
+        useLoft &&
+        (dir * HALF_L - aimX) * dir <= BOX_DEPTH + 2.0 &&
+        Math.abs(aimZ) <= BOX_WIDTH * 0.58 &&
+        chosenArrival.catchSuccessProb >= (isCornerArea ? 0.26 : 0.42) &&
+        (!chosenArrival.enemyWinsLandingRace || isCornerArea);
+
       const isOpenOutfield =
         m.role !== 'GK' &&
-        mateSpace >= 2.55 &&
+        !groundBlocked &&
+        mateSpace >= 2.35 &&
         !chosenArrival.frontBlockerClose &&
         !chosenArrival.enemyWinsLandingRace &&
         !chosenArrival.frontMarkedBeforeLine &&
         !chosenArrival.incomingSideMarked &&
         chosenArrival.catchSuccessProb >= 0.56 &&
         chosenSafety.passSafetyProb >= 0.50 &&
-        (laneOpen >= 0.58 || (useLoft && mateSpace >= 2.85 && d >= 5.0));
+        laneOpen >= 0.58;
 
       return {
         m,
@@ -256,6 +312,8 @@ export function evaluateThrowInPlan(
         mateSpace,
         goalProb,
         forwardGain,
+        groundBlocked,
+        intoBoxHeaderReady,
         needsLoft: useLoft,
         passStyle: chosenStyle,
         speed: chosenSpeed,
@@ -317,43 +375,29 @@ export function evaluateThrowInPlan(
     };
   }
 
-  if (isCornerArea) {
-    const outfieldCandidates = candidates.filter((c) => c.m.role !== 'GK');
-    const pool = outfieldCandidates.length > 0 ? outfieldCandidates : candidates;
-    pool.sort((a, b) => {
-      const scoreB =
-        b.goalProb * 2.5 +
-        b.arrival.catchSuccessProb * 0.95 +
-        b.safety.passSafetyProb * 0.55 -
-        (b.arrival.frontMarkedBeforeLine ? 0.35 : 0) -
-        (b.arrival.enemyWinsLandingRace ? 0.45 : 0);
-      const scoreA =
-        a.goalProb * 2.5 +
-        a.arrival.catchSuccessProb * 0.95 +
-        a.safety.passSafetyProb * 0.55 -
-        (a.arrival.frontMarkedBeforeLine ? 0.35 : 0) -
-        (a.arrival.enemyWinsLandingRace ? 0.45 : 0);
-      return scoreB - scoreA;
-    });
-    const chosen = pool[0];
+  // When ground lanes are blocked: prioritize box header recognition if favorable, else safest lofted teammate or GK
+  const boxHeaderCandidates = candidates.filter((c) => c.intoBoxHeaderReady);
+  if (boxHeaderCandidates.length > 0) {
+    boxHeaderCandidates.sort((a, b) => (b.goalProb * 2.2 + b.arrival.catchSuccessProb) - (a.goalProb * 2.2 + a.arrival.catchSuccessProb));
+    const chosen = boxHeaderCandidates[0];
     return {
       receiver: chosen.m,
       aimX: chosen.aimX,
       aimZ: chosen.aimZ,
       speed: chosen.speed,
       vy: chosen.vy,
-      isLoft: chosen.needsLoft,
+      isLoft: true,
       isEarlyOpen: false,
-      isCornerArea: true,
+      isCornerArea,
       passStyle: chosen.passStyle,
       passSafetyProb: chosen.safety.passSafetyProb,
       catchSuccessProb: chosen.arrival.catchSuccessProb,
       frontMarkedBeforeLine: chosen.arrival.frontMarkedBeforeLine,
-      reason: `Hết 3s góc biên (${PASS_STYLE_LABELS[chosen.passStyle]}): chuyền cho đồng đội có tỷ lệ ghi bàn cao nhất`,
+      reason: `Đá biên bị kèm sệt: chuyền bổng vào vòng cấm cho #${chosen.m.number} đánh đầu`,
     };
   }
 
-  // Sideline throw-in fallback: score Retention Safety & Reception Success distinctly (prefer GK reset when outfield is pressured)
+  // Fallback when trapped or no clear ground outlet: prefer safest lofted outfielder or GK (strong ground if near, loft if far)
   const bestOutfieldScore = Math.max(
     0,
     ...candidates
@@ -365,14 +409,16 @@ export function evaluateThrowInPlan(
       c.safety.passSafetyProb * 1.45 +
       c.arrival.catchSuccessProb * 1.25 +
       c.safety.outletScore * 0.25 +
-      c.goalProb * 0.35 +
+      c.goalProb * (isCornerArea ? 1.15 : 0.35) +
+      (c.needsLoft && c.groundBlocked ? 0.26 : 0) +
       (c.m.role !== 'GK' && c.forwardGain > 0 ? 0.08 : 0) +
-      (c.m.role === 'GK' && c.safety.passSafetyProb >= 0.58 && bestOutfieldScore < 0.62 ? 0.28 : 0) -
+      (!isCornerArea && c.m.role === 'GK' && c.safety.passSafetyProb >= 0.54 && bestOutfieldScore < 0.62 ? 0.32 : 0) -
+      (isCornerArea && c.m.role === 'GK' ? 3.5 : 0) -
       (c.arrival.frontMarkedBeforeLine ? 0.42 : 0) -
       (c.arrival.frontBlockerClose ? 0.38 : 0) -
       (c.arrival.enemyWinsLandingRace ? 0.34 : 0) -
       (c.safety.boundaryTrapped ? 0.20 : 0) -
-      (c.d > 16.5 ? 0.18 : 0);
+      (c.d > 16.5 && !c.needsLoft ? 0.18 : 0);
     return score(b) - score(a);
   });
   const safest = candidates[0];
@@ -386,15 +432,17 @@ export function evaluateThrowInPlan(
     vy: safest.vy,
     isLoft: safest.needsLoft,
     isEarlyOpen: false,
-    isCornerArea: false,
+    isCornerArea,
     passStyle: safest.passStyle,
     passSafetyProb: safest.safety.passSafetyProb,
     catchSuccessProb: safest.arrival.catchSuccessProb,
     frontMarkedBeforeLine: safest.arrival.frontMarkedBeforeLine,
     reason:
       safest.m.role === 'GK'
-        ? `Hết 3s biên dọc: trả bóng an toàn về thủ môn (${PASS_STYLE_LABELS[safest.passStyle]} · An toàn ${safetyPct}%)`
-        : `Hết 3s biên dọc: ${PASS_STYLE_LABELS[safest.passStyle]} (An toàn ${safetyPct}% · Nhận ${successPct}%)`,
+        ? safest.needsLoft
+          ? `Đá biên chuyền bổng an toàn về GK (An toàn ${safetyPct}%)`
+          : `Đá biên chuyền sệt mạnh về GK ở gần (An toàn ${safetyPct}%)`
+        : `Đá biên an toàn (${PASS_STYLE_LABELS[safest.passStyle]} · An toàn ${safetyPct}% · Nhận ${successPct}%)`,
   };
 }
 
@@ -604,7 +652,9 @@ export class FootballSimulation {
         teamNotesBindings?.home?.passNotes ?? initialPassNotes,
         teamNotesBindings?.home?.onPassNotesChange ?? onPassNotesChange,
         teamNotesBindings?.home?.dribbleNotes ?? initialDribbleNotes,
-        teamNotesBindings?.home?.onDribbleNotesChange ?? onDribbleNotesChange
+        teamNotesBindings?.home?.onDribbleNotesChange ?? onDribbleNotesChange,
+        teamNotesBindings?.home?.gkNotes ?? [],
+        teamNotesBindings?.home?.onGKNotesChange
       ),
       away: new LearningNotesStore(
         teamNotesBindings?.away?.shotNotes ?? [],
@@ -612,7 +662,9 @@ export class FootballSimulation {
         teamNotesBindings?.away?.passNotes ?? [],
         teamNotesBindings?.away?.onPassNotesChange,
         teamNotesBindings?.away?.dribbleNotes ?? [],
-        teamNotesBindings?.away?.onDribbleNotesChange
+        teamNotesBindings?.away?.onDribbleNotesChange,
+        teamNotesBindings?.away?.gkNotes ?? [],
+        teamNotesBindings?.away?.onGKNotesChange
       ),
     };
     this.ball = createInitialBall();
@@ -692,6 +744,22 @@ export class FootballSimulation {
 
   public clearDribbleNotes(team: TeamId = 'home') {
     this.teamNotes[team].clearDribbleNotes();
+  }
+
+  public getGKNotes(team: TeamId = 'home'): GKSkillNote[] {
+    return this.teamNotes[team].getGKNotes();
+  }
+
+  public setGKNotes(notes: GKSkillNote[], notify = false, team: TeamId = 'home') {
+    this.teamNotes[team].setGKNotes(notes, notify);
+  }
+
+  public deleteGKNote(category: GKSkillCategory, team: TeamId = 'home') {
+    this.teamNotes[team].deleteGKNote(category);
+  }
+
+  public clearGKNotes(team: TeamId = 'home') {
+    this.teamNotes[team].clearGKNotes();
   }
 
   public getTeamTelemetrySummary(): Record<TeamId, TeamTacticalSummary> {
@@ -1153,6 +1221,20 @@ export class FootballSimulation {
   }
 
   private triggerGoal(scoringTeam: TeamId) {
+    const concedingTeam: TeamId = scoringTeam === 'home' ? 'away' : 'home';
+    const concedingGK = this.players.find((pl) => pl.team === concedingTeam && pl.role === 'GK');
+    if (concedingGK) {
+      const dir = getTeamDir(concedingTeam, this.half);
+      const ownGoalX = -dir * HALF_L;
+      const cat = classifyGKShotCategory(this.ball, concedingGK, ownGoalX, dir);
+      this.teamNotes[concedingTeam].recordGKShotOutcome(
+        cat,
+        false,
+        Math.abs(this.ball.spinY) >= 0.75,
+        cat === 'CLOSE_1V1',
+        'Thủng lưới — GK tự rút kinh nghiệm vị trí & góc cản'
+      );
+    }
     this.teamNotes.home.onGoalScored(scoringTeam);
     this.teamNotes.away.onGoalScored(scoringTeam);
     if (
@@ -1645,6 +1727,12 @@ export class FootballSimulation {
           this.activeShotTracker.outcomeRecorded = true;
         }
       },
+      onGKSaveOutcome: (gk, category, saved, hasCurve, rush1v1, detailReason) => {
+        this.teamNotes[gk.team].recordGKShotOutcome(category, saved, hasCurve, rush1v1, detailReason);
+      },
+      onGKDistribution: (gk, isLong) => {
+        this.teamNotes[gk.team].startGKDistribution(gk.team, isLong, this.clockSec);
+      },
       setFocusSummary: (summary) => {
         this.aiFocusSummary = summary;
       },
@@ -1733,6 +1821,17 @@ export class FootballSimulation {
   private updatePlayersAI(dt: number) {
     const ref = this.referee;
     this.tickCount += 1;
+
+    for (const pl of this.players) {
+      if (pl.legPowerTimer && pl.legPowerTimer > 0) {
+        pl.legPowerTimer = Math.max(0, pl.legPowerTimer - dt);
+        if (pl.legPowerTimer <= 0) pl.legPowerPct = 0;
+      }
+      if (ref.phase !== 'PLAY') {
+        pl.armContactLeft = 0;
+        pl.armContactRight = 0;
+      }
+    }
 
     if (ref.phase === 'GOAL_CELEBRATION') {
       updateGoalCelebration(
@@ -1853,7 +1952,7 @@ export class FootballSimulation {
       if (consumedByAction) continue;
 
       if (p.role === 'GK') {
-        updateGoalkeeperAI(p, this.players, this.ball, this.half, this.config, dt, gkHooks, this.rng.fn);
+        updateGoalkeeperAI(p, this.players, this.ball, this.half, this.config, dt, gkHooks, this.rng.fn, this.teamNotes[p.team]);
       } else {
         const isPresser = (p.team === 'home' ? homePressers : awayPressers).has(p.id);
         updateOutfieldAI(
@@ -1873,7 +1972,7 @@ export class FootballSimulation {
       }
     }
 
-    applyPlayerSeparation(this.players, dt);
+    applyPlayerSeparation(this.players, dt, this.ball);
   }
 
   private notifyBallTouched(byPlayer: PlayerEntity) {
@@ -2087,6 +2186,10 @@ export class FootballSimulation {
     p.actionDuration = 0.26;
     p.actionTimer = 0.26;
     p.cooldown = 0.26;
+    // Unified leg power bar: GK normalizes against pass speed (pass-only), outfielders normalize against unified max leg speed
+    const unifiedLegRef = p.role === 'GK' ? Math.max(12, this.config.physics.highPassSpeed) : Math.max(15, this.config.physics.highShotSpeed);
+    p.legPowerPct = clamp(Math.round((effectivePassSpeed / unifiedLegRef) * 100), 14, 100);
+    p.legPowerTimer = 0.85;
     this.sound.playKick(clamp(speed / 24, 0.25, 0.9));
   }
 
@@ -2209,6 +2312,8 @@ export class FootballSimulation {
     p.actionDuration = 0.30;
     p.actionTimer = 0.30;
     p.cooldown = 0.36;
+    p.legPowerPct = powerPct;
+    p.legPowerTimer = 0.85;
 
     const expBonus = clamp(Number.isFinite(extra?.aimPointsExp) ? (extra?.aimPointsExp ?? 0) : 0, 0, 10) * 0.9;
     const weakAccPenalty = isWeakFoot ? 17 : 0;

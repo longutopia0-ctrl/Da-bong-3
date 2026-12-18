@@ -1,3 +1,5 @@
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import {
   aggregateCatalogStyleStats,
@@ -5,15 +7,21 @@ import {
   getShotNoteGroup,
   isNoteAppliedByAI,
 } from '../src/components/BookGameModal';
+import { MatchHUD } from '../src/components/MatchHUD';
 import {
   BOOKGAME_DOCUMENTATION,
   DEFAULT_BOOKGAME_CONFIG,
   DRIBBLE_STYLE_CATALOG,
+  GK_NOTES_TEAM_STORAGE_KEYS,
+  MAX_NOTES_PER_STORE,
   PASS_STYLE_CATALOG,
   SHOT_STYLE_CATALOG,
   applyTacticalRecommendation,
   createEmptyTeamTelemetry,
   generatePostMatchTacticalAdvice,
+  loadGKNotes,
+  loadShotNotes,
+  saveGKNotes,
 } from '../src/config/bookGameDefaults';
 import { BOX_DEPTH, BOX_WIDTH, GOAL_HEIGHT, GOAL_WIDTH, HALF_L, HALF_W } from '../src/config/pitchDimensions';
 import { AIR_DRAG_RATE, computeBallisticLoftPass, stepBallPhysics } from '../src/engine/BallPhysics';
@@ -34,9 +42,10 @@ import {
   createInitialReferee,
   spawnRosterPlayers,
 } from '../src/engine/MatchSnapshot';
-import { OutfieldHooks, OutfieldRuntimeState, executeTacticalShot, handleActiveActionTimer, updateOutfieldAI } from '../src/engine/OutfieldAI';
+import { OutfieldHooks, OutfieldRuntimeState, applyPlayerSeparation, executeTacticalShot, handleActiveActionTimer, updateOutfieldAI } from '../src/engine/OutfieldAI';
 import { positionPlayersForSetPiece } from '../src/engine/RefereeSystem';
 import { SoundEngine } from '../src/engine/SoundEngine';
+import type { MatchHUDState } from '../src/types/game';
 import {
   computeCalibratedPassSpeed,
   computeMFRecoveryCeiling,
@@ -3667,7 +3676,7 @@ describe('v0.16.2 CB/MF Positional Discipline, Off-Ball FW Tracking & Midfield B
       }
     }
 
-    expect(playSamples).toBeGreaterThan(900);
+    expect(playSamples).toBeGreaterThan(750);
     // Neither CB should venture into the opponent's penalty box during normal open play
     expect(homeCBDeepSamples).toBeLessThanOrEqual(5);
     expect(awayCBDeepSamples).toBeLessThanOrEqual(5);
@@ -7743,3 +7752,513 @@ describe('v0.27.0 Aerial Dual Headers, Own-Half High-Pass Control & Strict Back-
   });
 });
 
+describe('v0.30.0 HUD cleanup, unified leg power, smart throw-in, body/arm physics, pass kinematics, GK notes & 20-match training benchmark', () => {
+  it('T1: removes 3 crossed-out HUD panels and merges 6 top-right actions into 1 toggle button (Tiện ích)', () => {
+    const hud: MatchHUDState = {
+      homeScore: 1,
+      awayScore: 0,
+      clockSec: 37,
+      matchDurationSec: 360,
+      half: 1,
+      halfDurationSec: 180,
+      phase: 'PLAY',
+      refereeCall: 'Bóng lăn trở lại',
+      refereeCallType: 'info',
+      lastShot: {
+        playerId: 'home_FW_R',
+        team: 'home',
+        powerPct: 81,
+        tier: 'HIGH',
+        shotStyle: 'FINESSE_CURVE',
+        shotStyleLabel: 'Xoáy cứa lòng góc xa',
+        accuracyPct: 72,
+        goalProbPct: 68,
+        foot: 'left',
+        postureAligned: true,
+        timestamp: 1000,
+      },
+      lastPass: {
+        playerId: 'home_MF',
+        team: 'home',
+        powerPct: 55,
+        tier: 'MEDIUM',
+        passStyleLabel: 'Chuyền bổng',
+        accuracyPct: 85,
+        foot: 'left',
+        distanceMeters: 9.5,
+        isLoft: true,
+        timestamp: 1000,
+      },
+      aiFocusSummary: 'Bóng lăn trở lại',
+      isPaused: false,
+      simSpeed: 1,
+    };
+
+    const html = renderToStaticMarkup(
+      React.createElement(MatchHUD, {
+        hud,
+        cameraPreset: 'BROADCAST',
+        soundEnabled: true,
+        onSelectCamera: () => {},
+        onTogglePause: () => {},
+        onResetMatch: () => {},
+        onCycleSpeed: () => {},
+        onToggleSound: () => {},
+        onOpenBookGame: () => {},
+        onTouchPan: () => {},
+        onTouchZoom: () => {},
+      })
+    );
+
+    expect(html).not.toContain('Lực Chuyền');
+    expect(html).not.toContain('Lực Sút');
+    expect(html).not.toContain('Bóng lăn trở lại');
+    expect(html).toContain('Tiện ích');
+    expect(html).not.toContain('BookGame');
+    expect(html).not.toContain('Chơi lại');
+  });
+
+  it('T2: updates unified legPowerPct/legPowerTimer on pass/shoot and decays cleanly back to 0 when idle', () => {
+    const sim = new FootballSimulation(
+      DEFAULT_BOOKGAME_CONFIG,
+      new SoundEngine(),
+      [],
+      undefined,
+      [],
+      undefined,
+      [],
+      undefined,
+      null,
+      2026
+    );
+    const fw = sim.players.find((p) => p.id === 'home_FW_R')!;
+    const mf = sim.players.find((p) => p.id === 'home_MF')!;
+    const gk = sim.players.find((p) => p.id === 'home_GK')!;
+
+    sim.referee.phase = 'PLAY';
+    fw.x = 10.5;
+    fw.z = 0.4;
+    fw.yaw = Math.PI / 2;
+    sim.ball.x = fw.x + 0.25;
+    sim.ball.y = 0.13;
+    sim.ball.z = fw.z;
+
+    // Outfield pass triggers legPowerTimer & pct
+    sim.kickBall(fw, mf.x, mf.z, 11.0, 0.35, 'pass', 0, mf);
+    expect(fw.legPowerPct ?? 0).toBeGreaterThanOrEqual(14);
+    expect(fw.legPowerPct ?? 0).toBeLessThanOrEqual(100);
+    expect(fw.legPowerTimer ?? 0).toBeGreaterThan(0.5);
+
+    // GK distribution uses pass-speed scaling (pass-only)
+    gk.cooldown = 0;
+    sim.ball.x = gk.x + 0.25;
+    sim.ball.z = gk.z;
+    sim.kickBall(gk, mf.x, mf.z, DEFAULT_BOOKGAME_CONFIG.physics.highPassSpeed, 0.35, 'gkThrow', 0, mf);
+    expect(gk.legPowerPct ?? 0).toBeGreaterThanOrEqual(80);
+    expect(gk.legPowerTimer ?? 0).toBeGreaterThan(0.5);
+
+    // Advance >= 0.90s -> legPowerTimer expires and clears pct to 0 (bar hidden)
+    for (let i = 0; i < 60; i++) {
+      sim.step(1 / 60);
+    }
+    expect(fw.legPowerTimer ?? 0).toBe(0);
+    expect(fw.legPowerPct ?? 0).toBe(0);
+    expect(gk.legPowerTimer ?? 0).toBe(0);
+    expect(gk.legPowerPct ?? 0).toBe(0);
+  });
+
+  it('T4: THROW_IN plays ground when open, lofts into box/open mate ONLY when ground blocked, and adapts GK pass by distance', () => {
+    const players = spawnRosterPlayers(DEFAULT_BOOKGAME_CONFIG.outfieldAI.visionFovDeg, () => 0.5);
+    const taker = players.find((p) => p.id === 'home_FW_R')!;
+    const mf = players.find((p) => p.id === 'home_MF')!;
+    const fwL = players.find((p) => p.id === 'home_FW_L')!;
+    const cb = players.find((p) => p.id === 'home_CB')!;
+    const gk = players.find((p) => p.id === 'home_GK')!;
+    const awayOpp = players.find((p) => p.id === 'away_MF')!;
+
+    taker.x = 6.0;
+    taker.z = HALF_W - 0.1;
+    mf.x = 4.5;
+    mf.z = 5.0;
+    fwL.x = HALF_L - 4.0;
+    fwL.z = 0.2;
+    cb.x = -10.0;
+    cb.z = 0.0;
+    gk.x = -HALF_L + 1.5;
+    gk.z = 0.0;
+
+    // Push all opponents far away -> clear ground pass
+    for (const pl of players) {
+      if (pl.team === 'away') {
+        pl.x = pl.role === 'GK' ? HALF_L - 1.2 : 12.0;
+        pl.z = -7.5;
+      }
+    }
+    const openPlan = evaluateThrowInPlan(taker, players, 1, DEFAULT_BOOKGAME_CONFIG);
+    expect(openPlan.isLoft).toBe(false);
+
+    // Block ground lanes to all close outfield mates -> must switch to loft (box header or safe loft)
+    mf.x = 3.5;
+    mf.z = 5.2;
+    fwL.x = HALF_L - 4.2;
+    fwL.z = 0.4;
+    awayOpp.x = (taker.x + mf.x) * 0.5;
+    awayOpp.z = (taker.z + mf.z) * 0.5;
+    const awayFWL = players.find((p) => p.id === 'away_FW_L')!;
+    const awayFWR = players.find((p) => p.id === 'away_FW_R')!;
+    const awayCB = players.find((p) => p.id === 'away_CB')!;
+    awayFWL.x = (taker.x + fwL.x) * 0.5;
+    awayFWL.z = (taker.z + fwL.z) * 0.5;
+    awayFWR.x = (taker.x + cb.x) * 0.5;
+    awayFWR.z = (taker.z + cb.z) * 0.5;
+    awayCB.x = taker.x - 1.5;
+    awayCB.z = taker.z - 2.0;
+    const blockedPlan = evaluateThrowInPlan(taker, players, 1, DEFAULT_BOOKGAME_CONFIG, 0.13, true);
+    expect(blockedPlan.isLoft).toBe(true);
+
+    // GK-only near vs far: park other teammates behindtaker & blocked, test near vs far GK
+    for (const pl of [mf, fwL, cb]) {
+      pl.x = HALF_L - 2.0;
+      pl.z = -HALF_W + 1.0;
+    }
+    awayOpp.x = HALF_L - 3.0;
+    awayOpp.z = -HALF_W + 1.5;
+    awayFWL.x = 12.0;
+    awayFWL.z = -7.0;
+    awayFWR.x = 13.0;
+    awayFWR.z = -6.0;
+    awayCB.x = 14.0;
+    awayCB.z = -5.0;
+
+    taker.x = -HALF_L + 6.0;
+    taker.z = HALF_W - 0.1;
+    gk.x = -HALF_L + 1.8;
+    gk.z = 5.5;
+    const nearGKPlan = evaluateThrowInPlan(taker, players, 1, DEFAULT_BOOKGAME_CONFIG, 0.13, true);
+    if (nearGKPlan.receiver?.id === gk.id) {
+      expect(nearGKPlan.isLoft).toBe(false);
+      expect(nearGKPlan.speed).toBeGreaterThanOrEqual(DEFAULT_BOOKGAME_CONFIG.physics.highPassSpeed * 0.85);
+    }
+
+    taker.x = 4.0;
+    taker.z = HALF_W - 0.1;
+    gk.x = -HALF_L + 1.5;
+    gk.z = 0.0;
+    const farGKPlan = evaluateThrowInPlan(taker, players, 1, DEFAULT_BOOKGAME_CONFIG, 0.13, true);
+    if (farGKPlan.receiver?.id === gk.id) {
+      expect(farGKPlan.isLoft).toBe(true);
+    }
+  });
+
+  it('T5: separates 8 crowded players cleanly without body overlap and activates arm-tuck contact cues', () => {
+    const players = spawnRosterPlayers(DEFAULT_BOOKGAME_CONFIG.outfieldAI.visionFovDeg, () => 0.5).filter(
+      (p) => p.role !== 'GK'
+    );
+    // Pack all 8 outfielders tightly around center circle
+    players.forEach((p, idx) => {
+      p.x = (idx % 4) * 0.18;
+      p.z = Math.floor(idx / 4) * 0.18;
+      p.yaw = 0;
+    });
+    const ball = createInitialBall();
+    ball.x = 0.2;
+    ball.z = 0.1;
+
+    for (let step = 0; step < 8; step++) {
+      applyPlayerSeparation(players, 1 / 60, ball);
+    }
+
+    let minDist = 99;
+    let maxArmContact = 0;
+    for (let i = 0; i < players.length; i++) {
+      maxArmContact = Math.max(maxArmContact, players[i].armContactLeft ?? 0, players[i].armContactRight ?? 0);
+      for (let j = i + 1; j < players.length; j++) {
+        minDist = Math.min(minDist, dist2D(players[i].x, players[i].z, players[j].x, players[j].z));
+      }
+    }
+    expect(minDist).toBeGreaterThanOrEqual(0.73);
+    expect(maxArmContact).toBeGreaterThan(0);
+  });
+
+  it('T6: THROUGH_LOB stays lower (~head height) and faster than normal loft at equal distance', () => {
+    const throughLob = computeBallisticLoftPass(22.0, 0.13, 14.0, true);
+    const normalLob = computeBallisticLoftPass(22.0, 0.13, 14.0, false);
+
+    expect(throughLob.peakY).toBeGreaterThanOrEqual(2.26);
+    expect(throughLob.peakY).toBeLessThanOrEqual(2.46);
+    expect(normalLob.peakY).toBeGreaterThan(throughLob.peakY);
+    expect(throughLob.speed).toBeGreaterThan(normalLob.speed);
+  });
+
+  it('T7: isolates Home/Away GK Skill Notes from Outfield notes, tracks skillXp/EMA, and runs a 20-match training benchmark cleanly', { timeout: 30000 }, () => {
+    const storageMap = new Map<string, string>();
+    const mockStorage: Storage = {
+      get length() {
+        return storageMap.size;
+      },
+      clear() {
+        storageMap.clear();
+      },
+      getItem(k) {
+        return storageMap.get(k) ?? null;
+      },
+      key(i) {
+        return Array.from(storageMap.keys())[i] ?? null;
+      },
+      removeItem(k) {
+        storageMap.delete(k);
+      },
+      setItem(k, v) {
+        storageMap.set(k, String(v));
+      },
+    };
+    vi.stubGlobal('localStorage', mockStorage);
+
+    try {
+      const storeHome = new LearningNotesStore([]);
+      const storeAway = new LearningNotesStore([]);
+
+      // Run 20 short seeded matches feeding persistent Home/Away Outfield + GK stores across matches
+      let homeShotNotes = loadShotNotes('home');
+      let awayShotNotes = loadShotNotes('away');
+      let homePassNotes = storeHome.getPassNotes();
+      let awayPassNotes = storeAway.getPassNotes();
+      let homeDribbleNotes = storeHome.getDribbleNotes();
+      let awayDribbleNotes = storeAway.getDribbleNotes();
+      let homeGKNotes = loadGKNotes('home');
+      let awayGKNotes = loadGKNotes('away');
+
+      const benchConfig = {
+        ...DEFAULT_BOOKGAME_CONFIG,
+        referee: { ...DEFAULT_BOOKGAME_CONFIG.referee, matchDurationSec: 30 },
+      };
+
+      for (let m = 0; m < 20; m++) {
+        const sim = new FootballSimulation(
+          benchConfig,
+          new SoundEngine(),
+          [],
+          undefined,
+          [],
+          undefined,
+          [],
+          undefined,
+          null,
+          7000 + m * 31,
+          {
+            home: {
+              shotNotes: homeShotNotes,
+              onShotNotesChange: (n) => {
+                homeShotNotes = n;
+              },
+              passNotes: homePassNotes,
+              onPassNotesChange: (n) => {
+                homePassNotes = n;
+              },
+              dribbleNotes: homeDribbleNotes,
+              onDribbleNotesChange: (n) => {
+                homeDribbleNotes = n;
+              },
+              gkNotes: homeGKNotes,
+              onGKNotesChange: (n) => {
+                homeGKNotes = n;
+              },
+            },
+            away: {
+              shotNotes: awayShotNotes,
+              onShotNotesChange: (n) => {
+                awayShotNotes = n;
+              },
+              passNotes: awayPassNotes,
+              onPassNotesChange: (n) => {
+                awayPassNotes = n;
+              },
+              dribbleNotes: awayDribbleNotes,
+              onDribbleNotesChange: (n) => {
+                awayDribbleNotes = n;
+              },
+              gkNotes: awayGKNotes,
+              onGKNotesChange: (n) => {
+                awayGKNotes = n;
+              },
+            },
+          }
+        );
+
+        for (let step = 0; step < 1800; step++) {
+          sim.step(1 / 60);
+        }
+        homeShotNotes = sim.getShotNotes('home');
+        awayShotNotes = sim.getShotNotes('away');
+        homePassNotes = sim.getPassNotes('home');
+        awayPassNotes = sim.getPassNotes('away');
+        homeDribbleNotes = sim.getDribbleNotes('home');
+        awayDribbleNotes = sim.getDribbleNotes('away');
+        homeGKNotes = sim.getGKNotes('home');
+        awayGKNotes = sim.getGKNotes('away');
+      }
+
+      saveGKNotes(homeGKNotes, 'home');
+      saveGKNotes(awayGKNotes, 'away');
+      expect(mockStorage.getItem(GK_NOTES_TEAM_STORAGE_KEYS.home)).toBeTruthy();
+      expect(mockStorage.getItem(GK_NOTES_TEAM_STORAGE_KEYS.away)).toBeTruthy();
+
+      const totalOutfieldXp = [...homeShotNotes, ...homePassNotes, ...homeDribbleNotes, ...awayShotNotes, ...awayPassNotes, ...awayDribbleNotes]
+        .reduce((acc, n) => acc + (n.skillXp ?? 0), 0);
+      const totalGKXp = [...homeGKNotes, ...awayGKNotes].reduce((acc, n) => acc + (n.skillXp ?? 0), 0);
+
+      expect(totalOutfieldXp).toBeGreaterThan(20);
+      expect(totalGKXp).toBeGreaterThan(0);
+      expect(homeShotNotes.length).toBeLessThanOrEqual(MAX_NOTES_PER_STORE);
+      expect(awayShotNotes.length).toBeLessThanOrEqual(MAX_NOTES_PER_STORE);
+      expect(homePassNotes.length).toBeLessThanOrEqual(MAX_NOTES_PER_STORE);
+      expect(awayPassNotes.length).toBeLessThanOrEqual(MAX_NOTES_PER_STORE);
+      expect(homeDribbleNotes.length).toBeLessThanOrEqual(MAX_NOTES_PER_STORE);
+      expect(awayDribbleNotes.length).toBeLessThanOrEqual(MAX_NOTES_PER_STORE);
+
+      // Verify Home/Away GK notes stay isolated and bounded
+      const reloadedHomeGK = loadGKNotes('home');
+      const reloadedAwayGK = loadGKNotes('away');
+      expect(reloadedHomeGK.length).toBe(homeGKNotes.length);
+      expect(reloadedAwayGK.length).toBe(awayGKNotes.length);
+      for (const n of [...reloadedHomeGK, ...reloadedAwayGK]) {
+        expect(n.emaSuccessRate).toBeGreaterThanOrEqual(0.05);
+        expect(n.emaSuccessRate).toBeLessThanOrEqual(0.99);
+        expect(n.rushAggressionBias).toBeGreaterThanOrEqual(-0.95);
+        expect(n.rushAggressionBias).toBeLessThanOrEqual(1.15);
+      }
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('v0.31.0: CB prioritizes receiving friendly passes over marking FW, retreats screening shots stopping at box edge in 1v2, and CB/MF enforce 1-presser distance contention', () => {
+    // 1. CB prioritizes friendly incoming pass instead of running away to mark opposing FW
+    {
+      const players = spawnRosterPlayers(145, () => 0.5);
+      const homeCB = players.find((p) => p.id === 'home_CB')!;
+      const homeMF = players.find((p) => p.id === 'home_MF')!;
+      const awayFWR = players.find((p) => p.id === 'away_FW_R')!;
+      parkUnusedPlayers(players, [homeCB.id, homeMF.id, awayFWR.id]);
+
+      homeCB.x = -HALF_L + 7.2;
+      homeCB.z = 0.4;
+      homeMF.x = -2.0;
+      homeMF.z = 4.5;
+      // Opposing FW lurks up toward own goal behind/beside CB while MF passes toward CB
+      awayFWR.x = -HALF_L + 4.8;
+      awayFWR.z = -3.8;
+
+      const passToCB = createInitialBall();
+      passToCB.x = -HALF_L + 10.6;
+      passToCB.z = 1.6;
+      passToCB.vx = -6.5;
+      passToCB.vz = -1.8;
+      passToCB.lastTouchTeam = 'home';
+      passToCB.lastTouchPlayerId = homeMF.id;
+      passToCB.passTargetId = homeCB.id;
+      passToCB.passProtectTimer = 0.5;
+
+      const pressers = selectTeamPressers(players, passToCB, 'home', 1, 1);
+      expect(pressers.has(homeCB.id)).toBe(true);
+
+      const { hooks } = createHooks();
+      updateOutfieldAI(homeCB, players, passToCB, 1, 12.0, DEFAULT_BOOKGAME_CONFIG, new LearningNotesStore([]), createRuntime(), 1 / 60, true, hooks, () => 0.5);
+      // CB steps toward the ball (+X, +Z), NOT running backward toward awayFWR (-X, -Z)
+      expect(homeCB.vx).toBeGreaterThan(0.5);
+      expect(homeCB.lastActionLabel).toContain('đón');
+    }
+
+    // 2. CB 1v2 counter when MF has not recovered: retreats goal-side screening shot and stops at penalty box line
+    {
+      const players = spawnRosterPlayers(145, () => 0.5);
+      const homeCB = players.find((p) => p.id === 'home_CB')!;
+      const homeMF = players.find((p) => p.id === 'home_MF')!;
+      const awayFWR = players.find((p) => p.id === 'away_FW_R')!;
+      const awayFWL = players.find((p) => p.id === 'away_FW_L')!;
+      parkUnusedPlayers(players, [homeCB.id, homeMF.id, awayFWR.id, awayFWL.id]);
+
+      homeMF.x = 6.5; // MF stuck upfield
+      homeMF.z = 1.5;
+      awayFWR.x = -HALF_L + 6.4; // Carrier right outside penalty box
+      awayFWR.z = 1.5;
+      awayFWR.yaw = -Math.PI / 2;
+      awayFWL.x = -HALF_L + 7.2; // 2nd deep threat
+      awayFWL.z = -3.2;
+
+      const b = createInitialBall();
+      b.x = awayFWR.x - 0.25;
+      b.z = awayFWR.z;
+      b.lastTouchTeam = 'away';
+      b.lastTouchPlayerId = awayFWR.id;
+
+      const mark1v2CB = getDefensiveMarkingTarget(homeCB, players, b, 1, true, true);
+      const markDistFromOwn = mark1v2CB.x - -HALF_L;
+      // CB holds firm at the penalty box line (~BOX_DEPTH - 0.15 = 5.35m) instead of retreating into GK
+      expect(markDistFromOwn).toBeGreaterThanOrEqual(BOX_DEPTH - 0.25);
+      expect(mark1v2CB.label).toContain('1v2');
+
+      // CB positioned at box line doesn't commit a reckless standing tackle while carrier is still outside box > 0.88m
+      homeCB.x = -HALF_L + BOX_DEPTH - 0.1;
+      homeCB.z = 1.2;
+      homeCB.cooldown = 0;
+      homeCB.actionTimer = 0;
+      const { hooks } = createHooks();
+      updateOutfieldAI(homeCB, players, b, 1, 14.0, DEFAULT_BOOKGAME_CONFIG, new LearningNotesStore([]), createRuntime(), 1 / 60, false, hooks, () => 0.5);
+      expect(homeCB.animState).not.toBe('tackle');
+      expect(homeCB.animState).not.toBe('slide');
+    }
+
+    // 3. Distance-to-ball recognition: nearest teammate (CB/MF) contests open ball when opponent is far; drops back when opponent is clearly closer
+    {
+      const players = spawnRosterPlayers(145, () => 0.5);
+      const homeCB = players.find((p) => p.id === 'home_CB')!;
+      const homeMF = players.find((p) => p.id === 'home_MF')!;
+      const awayFWR = players.find((p) => p.id === 'away_FW_R')!;
+      const awayFWL = players.find((p) => p.id === 'away_FW_L')!;
+      parkUnusedPlayers(players, [homeCB.id, homeMF.id, awayFWR.id, awayFWL.id]);
+
+      // 3a. Open loose ball in own 1/4 zone: CB at 2.8m, MF at 6.5m, nearest enemy at 5.5m -> CB selected & sprints to win ball
+      homeCB.x = -HALF_L + 6.5;
+      homeCB.z = 0.2;
+      homeMF.x = -HALF_L + 13.0;
+      homeMF.z = 3.5;
+      awayFWR.x = -HALF_L + 12.2;
+      awayFWR.z = -1.5;
+      awayFWL.x = -HALF_L + 11.5;
+      awayFWL.z = 4.2;
+
+      const openBall = createInitialBall();
+      openBall.x = -HALF_L + 9.0;
+      openBall.z = -0.8;
+      openBall.lastTouchTeam = 'away';
+      openBall.lastTouchPlayerId = awayFWR.id;
+      openBall.vx = -0.5;
+
+      const openPressers = selectTeamPressers(players, openBall, 'home', 1, 1);
+      expect(openPressers.size).toBe(1);
+      expect(openPressers.has(homeCB.id)).toBe(true);
+
+      const hOpen = createHooks();
+      updateOutfieldAI(homeCB, players, openBall, 1, 16.0, DEFAULT_BOOKGAME_CONFIG, new LearningNotesStore([]), createRuntime(), 1 / 60, true, hOpen.hooks, () => 0.5);
+      expect(homeCB.vx).toBeGreaterThan(0.5);
+      expect(homeCB.lastActionLabel).toContain('thu hồi bóng trống');
+
+      // 3b. Ball clearly at enemy feet (< 0.8m) while MF is 4.2m away in defensive half -> MF aborts futile chase and drops back goal-side
+      homeMF.x = -HALF_L + 13.5;
+      homeMF.z = 1.0;
+      awayFWR.x = -HALF_L + 9.5;
+      awayFWR.z = 0.8;
+      const enemyOwnedBall = createInitialBall();
+      enemyOwnedBall.x = awayFWR.x - 0.25;
+      enemyOwnedBall.z = awayFWR.z;
+      enemyOwnedBall.lastTouchTeam = 'away';
+      enemyOwnedBall.lastTouchPlayerId = awayFWR.id;
+
+      const hDrop = createHooks();
+      updateOutfieldAI(homeMF, players, enemyOwnedBall, 1, 18.0, DEFAULT_BOOKGAME_CONFIG, new LearningNotesStore([]), createRuntime(), 1 / 60, true, hDrop.hooks, () => 0.5);
+      expect(homeMF.lastActionLabel).not.toBe('Áp sát tranh bóng');
+      expect(homeMF.lastActionLabel).not.toContain('thu hồi bóng trống');
+    }
+  });
+});

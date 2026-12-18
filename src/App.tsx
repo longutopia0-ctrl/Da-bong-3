@@ -7,6 +7,8 @@ import {
   AIShotNote,
   BookGameConfig,
   CameraPreset,
+  GKSkillCategory,
+  GKSkillNote,
   LiveMatchSnapshot,
   MatchHUDState,
   TacticalRecommendation,
@@ -18,12 +20,14 @@ import {
   loadBookGameConfig,
   loadCameraPreset,
   loadDribbleNotes,
+  loadGKNotes,
   loadLiveMatchSnapshot,
   loadPassNotes,
   loadShotNotes,
   saveBookGameConfig,
   saveCameraPreset,
   saveDribbleNotes,
+  saveGKNotes,
   saveLiveMatchSnapshot,
   savePassNotes,
   saveShotNotes,
@@ -62,6 +66,10 @@ export default function App() {
   const [dribbleNotesByTeam, setDribbleNotesByTeam] = useState<Record<TeamId, AIDribbleNote[]>>(() => ({
     home: loadDribbleNotes('home'),
     away: loadDribbleNotes('away'),
+  }));
+  const [gkNotesByTeam, setGkNotesByTeam] = useState<Record<TeamId, GKSkillNote[]>>(() => ({
+    home: loadGKNotes('home'),
+    away: loadGKNotes('away'),
   }));
   const [cameraPreset, setCameraPreset] = useState<CameraPreset>(() => loadCameraPreset());
   const [bookOpen, setBookOpen] = useState(false);
@@ -203,6 +211,11 @@ export default function App() {
       onDribbleNotesChange: (updated: AIDribbleNote[]) => {
         saveDribbleNotes(updated, team);
         setDribbleNotesByTeam((prev) => ({ ...prev, [team]: updated }));
+      },
+      gkNotes: loadGKNotes(team),
+      onGKNotesChange: (updated: GKSkillNote[]) => {
+        saveGKNotes(updated, team);
+        setGkNotesByTeam((prev) => ({ ...prev, [team]: updated }));
       },
     });
     const sim = new FootballSimulation(
@@ -464,10 +477,13 @@ export default function App() {
           updateGoalNets(b.x, b.y, b.z, Math.hypot(b.vx, b.vy, b.vz), visualDt);
         }
 
-        // Sync 10 AI Player Rigs
+        // Sync 10 AI Player Rigs (billboard overhead leg-power bar toward camera)
         sim.players.forEach((p) => {
           const rig = playerRigs.get(p.id);
-          if (rig) updatePlayerRigAnimation(rig, p, animDt);
+          if (rig) {
+            const camYaw = Math.atan2(camera.position.x - p.x, camera.position.z - p.z);
+            updatePlayerRigAnimation(rig, p, animDt, camYaw);
+          }
         });
 
         // Sync Referee Rig (use velocity in m/s so run/idle animation doesn't flicker)
@@ -627,6 +643,12 @@ export default function App() {
     (sim, team, key) => sim.deleteDribbleNote(key, team),
     (sim, team) => sim.clearDribbleNotes(team)
   );
+  const gkNoteHandlers = makeNoteHandlers<GKSkillNote>(
+    setGkNotesByTeam,
+    saveGKNotes,
+    (sim, team, key) => sim.deleteGKNote(key as GKSkillCategory, team),
+    (sim, team) => sim.clearGKNotes(team)
+  );
 
   const handleResetMatch = useCallback(() => {
     clearLiveMatchSnapshot();
@@ -683,6 +705,7 @@ export default function App() {
         shotNotesByTeam={shotNotesByTeam}
         passNotesByTeam={passNotesByTeam}
         dribbleNotesByTeam={dribbleNotesByTeam}
+        gkNotesByTeam={gkNotesByTeam}
         lastShot={hudState.lastShot}
         tacticalRecommendations={hudState.tacticalRecommendations}
         teamTelemetry={hudState.teamTelemetry}
@@ -694,6 +717,8 @@ export default function App() {
         onClearPassNotes={passNoteHandlers.onClear}
         onDeleteDribbleNote={dribbleNoteHandlers.onDelete}
         onClearDribbleNotes={dribbleNoteHandlers.onClear}
+        onDeleteGKNote={(team, category) => gkNoteHandlers.onDelete(team, category)}
+        onClearGKNotes={gkNoteHandlers.onClear}
         onSave={handleSaveConfig}
         onClose={() => setBookOpen(false)}
       />

@@ -6,6 +6,8 @@ import {
   AIShotNote,
   BookGameConfig,
   DribbleStyle,
+  GKSkillCategory,
+  GKSkillNote,
   PassStyle,
   ShotStyle,
   ShotTelemetry,
@@ -19,6 +21,7 @@ import {
   DEFAULT_BOOKGAME_CONFIG,
   DRIBBLE_STYLE_CATALOG,
   DRIBBLE_STYLE_LABELS,
+  GK_SKILL_CATALOG,
   PASS_STYLE_CATALOG,
   PASS_STYLE_LABELS,
   SHOT_STYLE_CATALOG,
@@ -31,6 +34,7 @@ interface BookGameModalProps {
   shotNotesByTeam: Record<TeamId, AIShotNote[]>;
   passNotesByTeam: Record<TeamId, AIPassNote[]>;
   dribbleNotesByTeam: Record<TeamId, AIDribbleNote[]>;
+  gkNotesByTeam: Record<TeamId, GKSkillNote[]>;
   lastShot?: ShotTelemetry | null;
   tacticalRecommendations?: TacticalRecommendation[];
   teamTelemetry?: Record<TeamId, TeamTacticalSummary>;
@@ -42,11 +46,13 @@ interface BookGameModalProps {
   onClearPassNotes: (team: TeamId) => void;
   onDeleteDribbleNote: (team: TeamId, situationKey: string) => void;
   onClearDribbleNotes: (team: TeamId) => void;
+  onDeleteGKNote: (team: TeamId, category: GKSkillCategory) => void;
+  onClearGKNotes: (team: TeamId) => void;
   onSave: () => void;
   onClose: () => void;
 }
 
-type BookTab = 'shots' | 'passes' | 'dribbles' | 'sliders' | 'docs';
+type BookTab = 'shots' | 'passes' | 'dribbles' | 'gk' | 'sliders' | 'docs';
 type TuningSectionKey = 'outfield' | 'gk' | 'referee' | 'physics';
 
 interface SliderRowProps {
@@ -100,6 +106,8 @@ interface BaseBehaviorNote<TStyle extends string> {
   activeStyle: TStyle;
   avoidStyles: TStyle[];
   points: number;
+  skillXp?: number;
+  emaSuccessRate?: number;
   speedAdjustMult?: number;
   successCount: number;
   failCount: number;
@@ -311,6 +319,18 @@ function BehaviorNotesTab<
             <span className={pointsTextClass}>
               {pts}/10 {pointsUnitLabel}
             </span>
+            {typeof note.skillXp === 'number' && (
+              <>
+                <span className="text-slate-500">·</span>
+                <span className="text-emerald-300">XP {note.skillXp}</span>
+              </>
+            )}
+            {typeof note.emaSuccessRate === 'number' && (
+              <>
+                <span className="text-slate-500">·</span>
+                <span className="text-sky-300">EMA {Math.round(note.emaSuccessRate * 100)}%</span>
+              </>
+            )}
             <span className="text-slate-500">·</span>
             <span className="text-slate-400">
               {note.successCount} {noteStatSuccessWord} · {note.failCount} {noteStatFailWord}
@@ -555,6 +575,7 @@ export const BookGameModal: React.FC<BookGameModalProps> = ({
   shotNotesByTeam,
   passNotesByTeam,
   dribbleNotesByTeam,
+  gkNotesByTeam,
   lastShot,
   tacticalRecommendations,
   teamTelemetry,
@@ -566,6 +587,8 @@ export const BookGameModal: React.FC<BookGameModalProps> = ({
   onClearPassNotes,
   onDeleteDribbleNote,
   onClearDribbleNotes,
+  onDeleteGKNote,
+  onClearGKNotes,
   onSave,
   onClose,
 }) => {
@@ -597,6 +620,7 @@ export const BookGameModal: React.FC<BookGameModalProps> = ({
   const shotNotes = shotNotesByTeam[activeTeam];
   const passNotes = passNotesByTeam[activeTeam];
   const dribbleNotes = dribbleNotesByTeam[activeTeam];
+  const gkNotes = gkNotesByTeam[activeTeam];
 
   const sortedNotes = useMemo(
     () =>
@@ -736,12 +760,13 @@ export const BookGameModal: React.FC<BookGameModalProps> = ({
           </button>
         </div>
 
-        {/* Dedicated Behavior Tabs: Sút / Chuyền / Rê bóng / Điều chỉnh / Luật AI */}
+        {/* Dedicated Behavior Tabs: Sút / Chuyền / Rê bóng / Thủ môn GK / Điều chỉnh / Luật AI */}
         <div className="flex items-center gap-2 px-4 sm:px-5 py-2.5 bg-slate-900/70 border-b border-slate-800 overflow-x-auto shrink-0">
           {[
             { id: 'shots', label: `Hành vi sút (${shotNotes.length})` },
             { id: 'passes', label: `Hành vi chuyền (${passNotes.length})` },
             { id: 'dribbles', label: `Hành vi rê bóng (${dribbleNotes.length})` },
+            { id: 'gk', label: `Thủ môn GK (${gkNotes.length})` },
             { id: 'sliders', label: 'Điều chỉnh' },
             { id: 'docs', label: 'Luật AI' },
           ].map((item) => (
@@ -761,9 +786,11 @@ export const BookGameModal: React.FC<BookGameModalProps> = ({
 
         {/* Scrollable Content */}
         <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-6">
-          {(tab === 'shots' || tab === 'passes' || tab === 'dribbles') && (
+          {(tab === 'shots' || tab === 'passes' || tab === 'dribbles' || tab === 'gk') && (
             <div className="flex items-center justify-between gap-2 pb-1 border-b border-slate-800/80">
-              <span className="text-xs font-semibold text-slate-400">Bộ nhớ đội:</span>
+              <span className="text-xs font-semibold text-slate-400">
+                {tab === 'gk' ? 'Bộ nhớ thủ môn đội:' : 'Bộ nhớ cầu thủ sân:'}
+              </span>
               <div className="flex items-center gap-2">
                 {(
                   [
@@ -776,7 +803,9 @@ export const BookGameModal: React.FC<BookGameModalProps> = ({
                       ? shotNotesByTeam[t.id].length
                       : tab === 'passes'
                         ? passNotesByTeam[t.id].length
-                        : dribbleNotesByTeam[t.id].length;
+                        : tab === 'dribbles'
+                          ? dribbleNotesByTeam[t.id].length
+                          : gkNotesByTeam[t.id].length;
                   return (
                     <button
                       key={t.id}
@@ -862,13 +891,26 @@ export const BookGameModal: React.FC<BookGameModalProps> = ({
                 if (pts === 0 && isActive) return '0đ · Sắp xoay vòng nếu hỏng tiếp';
                 return '0đ · Xoay vòng thử kiểu khác';
               }}
-              renderExtraDetails={(note) =>
-                note.howScored ? (
-                  <div className="text-xs text-slate-300 leading-snug mt-1">
-                    <span className="text-slate-400">Ghi nhận:</span> {note.howScored}
-                  </div>
-                ) : null
-              }
+              renderExtraDetails={(note) => {
+                const hasPower = typeof note.powerBias === 'number' && Math.abs(note.powerBias) >= 0.008;
+                const hasAngle = typeof note.angleSafetyBias === 'number' && Math.abs(note.angleSafetyBias) >= 0.008;
+                return (
+                  <>
+                    {(hasPower || hasAngle) && (
+                      <span className="ml-2 text-[11px] font-mono-num text-amber-300/90">
+                        ({hasPower ? `Lực ${note.powerBias! >= 0 ? '+' : ''}${Math.round(note.powerBias! * 100)}%` : ''}
+                        {hasPower && hasAngle ? ' · ' : ''}
+                        {hasAngle ? `An toàn góc ${note.angleSafetyBias! >= 0 ? '+' : ''}${Math.round(note.angleSafetyBias! * 100)}%` : ''})
+                      </span>
+                    )}
+                    {note.howScored && (
+                      <div className="text-xs text-slate-300 leading-snug mt-1">
+                        <span className="text-slate-400">Ghi nhận:</span> {note.howScored}
+                      </div>
+                    )}
+                  </>
+                );
+              }}
               onClear={() => onClearShotNotes(activeTeam)}
               onDelete={(key) => onDeleteShotNote(activeTeam, key)}
             />
@@ -918,6 +960,16 @@ export const BookGameModal: React.FC<BookGameModalProps> = ({
                         (Hiệu chỉnh lực {Math.round(note.speedAdjustMult * 100)}%)
                       </span>
                     )}
+                  {typeof note.powerBias === 'number' && Math.abs(note.powerBias) >= 0.008 && (
+                    <span className="ml-2 text-[11px] font-mono-num text-emerald-300">
+                      (Lực vi chỉnh {note.powerBias >= 0 ? '+' : ''}{Math.round(note.powerBias * 100)}%)
+                    </span>
+                  )}
+                  {typeof note.leadBias === 'number' && Math.abs(note.leadBias) >= 0.02 && (
+                    <span className="ml-2 text-[11px] font-mono-num text-amber-300">
+                      (Đón đà {note.leadBias >= 0 ? '+' : ''}{note.leadBias.toFixed(2)}m)
+                    </span>
+                  )}
                   {note.lastReason && (
                     <div className="text-xs text-slate-300 leading-snug mt-1">
                       <span className="text-slate-400">Lý do:</span> {note.lastReason}
@@ -987,6 +1039,114 @@ export const BookGameModal: React.FC<BookGameModalProps> = ({
               onClear={() => onClearDribbleNotes(activeTeam)}
               onDelete={(key) => onDeleteDribbleNote(activeTeam, key)}
             />
+          )}
+
+          {/* TAB 3B: Dedicated Goalkeeper Skill XP Notes (Isolated from Outfield Notes) */}
+          {tab === 'gk' && (
+            <>
+              <section className="space-y-2.5">
+                <div className="flex items-baseline justify-between gap-2">
+                  <h3 className="font-display text-sm font-bold text-white uppercase tracking-wider">
+                    6 Kỹ năng chuyên biệt của Thủ môn GK
+                  </h3>
+                  <span className="text-[11px] text-slate-400 tabular-nums shrink-0">
+                    Lưu tách biệt hoàn toàn với 8 cầu thủ sân
+                  </span>
+                </div>
+                <div className="border border-slate-800 rounded-lg divide-y divide-slate-800/80 bg-slate-900/40">
+                  {GK_SKILL_CATALOG.map((entry) => {
+                    const matched = gkNotes.find((n) => n.situationKey === entry.category);
+                    return (
+                      <div key={entry.category} className="px-3.5 py-3 space-y-1">
+                        <div className="flex flex-wrap items-baseline justify-between gap-2">
+                          <span className="text-sm font-semibold text-slate-100">{entry.title}</span>
+                          {matched && (
+                            <span className="font-mono-num tabular-nums text-[11px] text-emerald-400 shrink-0">
+                              XP {matched.skillXp} · EMA {Math.round(matched.emaSuccessRate * 100)}%
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-xs text-slate-400 leading-snug">{entry.role}</p>
+                      </div>
+                    );
+                  })}
+                </div>
+              </section>
+
+              <section className="space-y-2.5">
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <h3 className="font-display text-sm font-bold text-white uppercase tracking-wider">
+                      Kinh nghiệm Thủ môn {activeTeam === 'home' ? 'Đội Xanh' : 'Đội Đỏ'} ({gkNotes.length})
+                    </h3>
+                    <p className="text-[11px] text-slate-400">
+                      GK tự học đọc đường cong xoáy, thời điểm lao 1v1, vùng hiểm góc cao và chọn cự ly phát bóng an toàn.
+                    </p>
+                  </div>
+                  {gkNotes.length > 0 && (
+                    <button
+                      onClick={() => onClearGKNotes(activeTeam)}
+                      className="flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-700 bg-slate-900 hover:bg-rose-950/70 hover:border-rose-600/60 text-xs font-semibold text-slate-200 hover:text-rose-300 transition-colors min-h-[40px] whitespace-nowrap shrink-0"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Xoá hết</span>
+                    </button>
+                  )}
+                </div>
+
+                {gkNotes.length === 0 ? (
+                  <div className="border border-dashed border-slate-800 rounded-lg px-4 py-6 text-center text-xs text-slate-400">
+                    Chưa có ghi chú thủ môn cho đội này. Qua các pha cản phá, đối mặt 1v1 hoặc phát bóng, GK sẽ tự tích lũy Skill XP và tự tinh chỉnh phản xạ.
+                  </div>
+                ) : (
+                  <div className="border border-slate-800 rounded-lg divide-y divide-slate-800/80 bg-slate-900/40">
+                    {gkNotes.map((note) => (
+                      <div key={note.situationKey} className="px-3.5 py-3 flex items-start justify-between gap-3">
+                        <div className="min-w-0 space-y-1 flex-1">
+                          <div className="flex flex-wrap items-center gap-2 text-[11px] font-semibold font-mono-num tabular-nums">
+                            <span className={note.status === 'ACTIVE' && note.failStreak === 0 ? 'text-emerald-400' : 'text-amber-400'}>
+                              {note.points >= 8 ? 'Phản xạ thuần thục' : note.points >= 3 ? 'Đang tiến bộ' : 'Đang tự hiệu chỉnh'}
+                            </span>
+                            <span className="text-slate-500">·</span>
+                            <span className="text-amber-300">{note.points}/10 điểm</span>
+                            <span className="text-slate-500">·</span>
+                            <span className="text-emerald-300">XP {note.skillXp}</span>
+                            <span className="text-slate-500">·</span>
+                            <span className="text-sky-300">EMA {Math.round(note.emaSuccessRate * 100)}%</span>
+                            <span className="text-slate-500">·</span>
+                            <span className="text-slate-400">
+                              {note.successCount} chuẩn · {note.failCount} lọt
+                            </span>
+                          </div>
+                          <div className="text-sm font-semibold text-slate-100 leading-snug">
+                            {note.situationLabel}
+                          </div>
+                          <div className="text-[11px] font-mono-num text-slate-300">
+                            Đọc xoáy {Math.round(note.curveReadGain * 100)}% · Lao 1v1 {note.rushAggressionBias >= 0 ? '+' : ''}{note.rushAggressionBias.toFixed(2)}m · Lực phát {note.distPowerBias >= 0 ? '+' : ''}{Math.round(note.distPowerBias * 100)}%
+                          </div>
+                          {note.lastReason && (
+                            <div className="text-xs text-slate-300 leading-snug">
+                              <span className="text-slate-400">Ghi nhận:</span> {note.lastReason}
+                            </div>
+                          )}
+                          {note.lessonNote && (
+                            <div className="text-xs text-emerald-300/90 leading-snug">{note.lessonNote}</div>
+                          )}
+                        </div>
+                        <button
+                          onClick={() => onDeleteGKNote(activeTeam, note.situationKey)}
+                          className="p-2 rounded-lg border border-slate-700 bg-slate-900 hover:bg-rose-950/70 hover:border-rose-600/60 text-slate-300 hover:text-rose-300 transition-colors min-w-[40px] min-h-[40px] flex items-center justify-center shrink-0"
+                          aria-label={`Xoá ghi chú GK ${note.situationLabel}`}
+                          title="Xoá kỹ năng GK này"
+                        >
+                          <X className="w-4 h-4" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
+            </>
           )}
 
           {/* TAB 4: Unified Clean Scrollable Sliders (Collapsible Sections + Jump Bar) */}

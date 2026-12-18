@@ -47,6 +47,7 @@ import {
   ShotChanceEval,
   ShotHeightZone,
   ShotPostZone,
+  computeCB1v2DelayTarget,
   computeCalibratedPassSpeed,
   computeMFRecoveryCeiling,
   computeSquareCrossSpeed,
@@ -564,31 +565,151 @@ function trySlideBallContact(
   }
 }
 
-export function applyPlayerSeparation(players: readonly PlayerEntity[], dt = 1 / 60) {
+function computeCurvedLoftLaunchAim(
+  px: number,
+  pz: number,
+  aimX: number,
+  aimZ: number,
+  spinY: number,
+  flightTime: number
+): { launchX: number; launchZ: number } {
+  if (Math.abs(spinY) < 0.05) {
+    return { launchX: aimX, launchZ: aimZ };
+  }
+  const dx = aimX - px;
+  const dz = aimZ - pz;
+  const dist = Math.max(0.5, Math.hypot(dx, dz));
+  const ux = dx / dist;
+  const uz = dz / dist;
+  const perpX = -uz;
+  const perpZ = ux;
+  const estDrift = 0.5 * dist * spinY * 0.165 * clamp(flightTime, 0.35, 1.35);
+  return {
+    launchX: clamp(aimX - perpX * estDrift * 0.80, -HALF_L + 1.25, HALF_L - 1.25),
+    launchZ: clamp(aimZ - perpZ * estDrift * 0.80, -HALF_W + 1.25, HALF_W - 1.25),
+  };
+}
+
+export function applyPlayerSeparation(
+  players: readonly PlayerEntity[],
+  dt = 1 / 60,
+  ball?: Pick<BallEntity, 'x' | 'z'>
+) {
   const dtScale = clamp(dt * 60, 0.25, 2.0);
+  const HARD_BODY_DIST = 0.78;
+  const ARM_BUFFER_DIST = 0.98;
+
   for (let i = 0; i < players.length; i++) {
-    const a = players[i];
-    if (a.isEjected) continue;
-    for (let j = i + 1; j < players.length; j++) {
-      const c = players[j];
-      if (c.isEjected) continue;
-      const dx = c.x - a.x;
-      const dz = c.z - a.z;
-      const d = Math.hypot(dx, dz);
-      if (d < 0.74 && d > 1e-4) {
-        const overlap = 0.74 - d;
-        const nx = dx / d;
-        const nz = dz / d;
-        const posEase = overlap * 0.18 * dtScale;
-        a.x -= nx * posEase;
-        a.z -= nz * posEase;
-        c.x += nx * posEase;
-        c.z += nz * posEase;
-        const velPush = overlap * 2.2 * dtScale;
-        a.vx -= nx * velPush;
-        a.vz -= nz * velPush;
-        c.vx += nx * velPush;
-        c.vz += nz * velPush;
+    players[i].armContactLeft = 0;
+    players[i].armContactRight = 0;
+  }
+
+  // 3 positional solver passes so crowded penalty-box clusters never overlap torsos or limbs
+  for (let iter = 0; iter < 3; iter++) {
+    for (let i = 0; i < players.length; i++) {
+      const a = players[i];
+      if (a.isEjected) continue;
+      for (let j = i + 1; j < players.length; j++) {
+        const c = players[j];
+        if (c.isEjected) continue;
+        // Do not push laterally if one player is airborne well above the other (diving GK / high leap)
+        if (Math.abs(a.y - c.y) > 0.72) continue;
+
+        const dx = c.x - a.x;
+        const dz = c.z - a.z;
+        const rawD = Math.hypot(dx, dz);
+        const d = rawD > 1e-4 ? rawD : 1e-4;
+        const nx = rawD > 1e-4 ? dx / d : Math.cos(i * 1.7 + j * 0.9);
+        const nz = rawD > 1e-4 ? dz / d : Math.sin(i * 1.7 + j * 0.9);
+
+        if (iter === 0 && rawD < ARM_BUFFER_DIST) {
+          const contactStrength = clamp((ARM_BUFFER_DIST - rawD) / (ARM_BUFFER_DIST - HARD_BODY_DIST * 0.92), 0, 1);
+          // Local +X (player's left shoulder) = (cos(yaw), -sin(yaw))
+          const aLeftX = Math.cos(a.yaw);
+          const aLeftZ = -Math.sin(a.yaw);
+          const aSideDot = nx * aLeftX + nz * aLeftZ;
+          if (aSideDot > 0.22) {
+            a.armContactLeft = Math.max(a.armContactLeft ?? 0, contactStrength);
+          } else if (aSideDot < -0.22) {
+            a.armContactRight = Math.max(a.armContactRight ?? 0, contactStrength);
+          } else {
+            a.armContactLeft = Math.max(a.armContactLeft ?? 0, contactStrength * 0.55);
+            a.armContactRight = Math.max(a.armContactRight ?? 0, contactStrength * 0.55);
+          }
+
+          const cLeftX = Math.cos(c.yaw);
+          const cLeftZ = -Math.sin(c.yaw);
+          const cSideDot = -nx * cLeftX + -nz * cLeftZ;
+          if (cSideDot > 0.22) {
+            c.armContactLeft = Math.max(c.armContactLeft ?? 0, contactStrength);
+          } else if (cSideDot < -0.22) {
+            c.armContactRight = Math.max(c.armContactRight ?? 0, contactStrength);
+          } else {
+            c.armContactLeft = Math.max(c.armContactLeft ?? 0, contactStrength * 0.55);
+            c.armContactRight = Math.max(c.armContactRight ?? 0, contactStrength * 0.55);
+          }
+        }
+
+        if (rawD < HARD_BODY_DIST) {
+          const overlap = HARD_BODY_DIST - rawD;
+
+          // Weighted leverage ("tì đè"): ball-side shielder, taller/fresher player resists displacement
+          let levA = (a.heightScale || 1) * (0.68 + clamp(a.stamina, 0, 100) / 100 * 0.32);
+          let levC = (c.heightScale || 1) * (0.68 + clamp(c.stamina, 0, 100) / 100 * 0.32);
+          if (a.animState === 'jockey' || a.animState === 'dribble') levA += 0.22;
+          if (c.animState === 'jockey' || c.animState === 'dribble') levC += 0.22;
+          levA += clamp(Math.hypot(a.vx, a.vz) / 5.5, 0, 0.20);
+          levC += clamp(Math.hypot(c.vx, c.vz) / 5.5, 0, 0.20);
+          if (ball && a.team !== c.team) {
+            const daBall = Math.hypot(ball.x - a.x, ball.z - a.z);
+            const dcBall = Math.hypot(ball.x - c.x, ball.z - c.z);
+            if (daBall < dcBall - 0.12) levA += 0.24;
+            else if (dcBall < daBall - 0.12) levC += 0.24;
+          }
+          if (a.role === 'GK') levA += 0.35;
+          if (c.role === 'GK') levC += 0.35;
+
+          const totalLev = Math.max(0.2, levA + levC);
+          const shareA = levC / totalLev;
+          const shareC = levA / totalLev;
+
+          const posFactor = iter === 0 ? 0.58 : iter === 1 ? 0.78 : 0.94;
+          const posPush = overlap * posFactor;
+          a.x = clamp(a.x - nx * posPush * shareA, -HALF_L - 1.2, HALF_L + 1.2);
+          a.z = clamp(a.z - nz * posPush * shareA, -HALF_W - 1.2, HALF_W + 1.2);
+          c.x = clamp(c.x + nx * posPush * shareC, -HALF_L - 1.2, HALF_L + 1.2);
+          c.z = clamp(c.z + nz * posPush * shareC, -HALF_W - 1.2, HALF_W + 1.2);
+
+          if (iter === 0) {
+            // Normal relative velocity damping + physical leverage push
+            const relVn = (c.vx - a.vx) * nx + (c.vz - a.vz) * nz;
+            if (relVn < 0) {
+              const impulse = -relVn * 0.85;
+              a.vx -= nx * impulse * shareA;
+              a.vz -= nz * impulse * shareA;
+              c.vx += nx * impulse * shareC;
+              c.vz += nz * impulse * shareC;
+            }
+            const velPush = overlap * 2.4 * dtScale;
+            a.vx -= nx * velPush * shareA;
+            a.vz -= nz * velPush * shareA;
+            c.vx += nx * velPush * shareC;
+            c.vz += nz * velPush * shareC;
+          }
+        } else if (iter === 0 && rawD < ARM_BUFFER_DIST && a.team !== c.team) {
+          // Subtle shoulder-to-shoulder leverage nudge in arm contact zone
+          const softOverlap = (ARM_BUFFER_DIST - rawD) / (ARM_BUFFER_DIST - HARD_BODY_DIST);
+          const levA = (a.heightScale || 1) * (0.7 + clamp(a.stamina, 0, 100) / 100 * 0.3) + (a.animState === 'jockey' || a.animState === 'dribble' ? 0.20 : 0);
+          const levC = (c.heightScale || 1) * (0.7 + clamp(c.stamina, 0, 100) / 100 * 0.3) + (c.animState === 'jockey' || c.animState === 'dribble' ? 0.20 : 0);
+          const totalLev = Math.max(0.2, levA + levC);
+          const shareA = levC / totalLev;
+          const shareC = levA / totalLev;
+          const nudge = softOverlap * 0.65 * dtScale;
+          a.vx -= nx * nudge * shareA;
+          a.vz -= nz * nudge * shareA;
+          c.vx += nx * nudge * shareC;
+          c.vz += nz * nudge * shareC;
+        }
       }
     }
   }
@@ -1100,7 +1221,9 @@ export function executeTacticalShot(
     isWeakFootPre ||
     strideSpeed > 4.0;
   // Allow HIGH power / TOP_A / off-balance / weak-foot shots to graze posts or miss wide realistically
-  const postSafeFrac = tier === 'HIGH' ? 0.56 : riskyPostAttempt ? 0.515 : sit.distGoal < 6.8 ? 0.46 : 0.45;
+  const basePostSafeFrac = tier === 'HIGH' ? 0.56 : riskyPostAttempt ? 0.515 : sit.distGoal < 6.8 ? 0.46 : 0.45;
+  const angleSafetyBias = existingNote?.angleSafetyBias ?? 0;
+  const postSafeFrac = clamp(basePostSafeFrac - angleSafetyBias * 0.35, 0.40, 0.58);
   const finalTargetZ = clamp(targetZ + zJitter, -GOAL_WIDTH * postSafeFrac, GOAL_WIDTH * postSafeFrac);
   const yVariance =
     tier === 'HIGH'
@@ -1120,9 +1243,10 @@ export function executeTacticalShot(
             GOAL_HEIGHT + (tier === 'HIGH' || shotEval.heightZone === 'TOP_A' || prePostureDelta > 0.7 ? 0.24 : -0.02)
           )
         : targetY;
-  // Realistic strike speed calibration when off-balance or rushing (no inside-box laser exemption)
+  // Realistic strike speed calibration when off-balance or rushing + learned powerBias
   const gentlePaceCalib = strideSpeed > 3.8 || prePostureDelta > 0.45 ? 0.93 : 0.96;
-  const calibratedBaseSpeed = baseSpeed * gentlePaceCalib;
+  const shotPowerBiasMult = clamp(1 + (existingNote?.powerBias ?? 0), 0.88, 1.12);
+  const calibratedBaseSpeed = baseSpeed * gentlePaceCalib * shotPowerBiasMult;
   let finalLaunchX = oppGoalX;
   let finalLaunchZ = finalTargetZ;
   if (chosenStyle === 'FINESSE_CURVE') {
@@ -2210,8 +2334,12 @@ function handleBallPossessionDecision(
             (bestPass.passStyle === 'THROUGH_LOB' && finalAimX * dir > 3.5) ||
             (finalAimX * dir > 8.0 && bestPass.laneOpen >= 0.60)
         );
+        const pressSpinY = bestPass.spinY ?? 0;
+        const pressLaunch = pressLoft
+          ? computeCurvedLoftLaunchAim(p.x, p.z, finalAimX, finalAimZ, pressSpinY, pressLoft.flightTime)
+          : { launchX: finalAimX, launchZ: finalAimZ };
         notes.startPassEvaluation(p, dir, 'PLAY', clockSec, bestPass.player, bestPass.passStyle, bestPass.laneOpen, nearestOutfieldEnemyDist, finalAimX, finalAimZ, pressSpeed);
-        hooks.kickBall(p, finalAimX, finalAimZ, pressSpeed, pressLoft ? pressLoft.vy : 0.2, 'pass', 0, bestPass.player, pressIsKeyAssist);
+        hooks.kickBall(p, pressLaunch.launchX, pressLaunch.launchZ, pressSpeed, pressLoft ? pressLoft.vy : 0.2, 'pass', pressSpinY, bestPass.player, pressIsKeyAssist);
         scheduleGiveAndGoRun(p, bestPass.player, finalAimX, finalAimZ, dir, enemies, players, clockSec, runtime);
         p.lastActionLabel = nearBoundary ? 'Thoát biên chuyền an toàn' : bestPass.label;
         hooks.setFocusSummary(`${p.team === 'home' ? 'Xanh' : 'Đỏ'} #${p.number} thoát ép chuyền an toàn`);
@@ -2428,7 +2556,11 @@ function handleBallPossessionDecision(
       bestPass.isThrough ||
       (bestPass.passStyle === 'THROUGH_LOB' && finalAimX * dir > 3.5) ||
       (finalAimX * dir > 8.0 && bestPass.laneOpen >= 0.60);
-    hooks.kickBall(p, finalAimX, finalAimZ, passSpeed, passVy, 'pass', 0, bestPass.player, isKeyBoxPass);
+    const passSpinY = bestPass.spinY ?? 0;
+    const passLaunch = mainLoft
+      ? computeCurvedLoftLaunchAim(p.x, p.z, finalAimX, finalAimZ, passSpinY, mainLoft.flightTime)
+      : { launchX: finalAimX, launchZ: finalAimZ };
+    hooks.kickBall(p, passLaunch.launchX, passLaunch.launchZ, passSpeed, passVy, 'pass', passSpinY, bestPass.player, isKeyBoxPass);
     scheduleGiveAndGoRun(p, bestPass.player, finalAimX, finalAimZ, dir, enemies, players, clockSec, runtime);
     p.lastActionLabel = bestPass.label;
     hooks.setFocusSummary(`${p.team === 'home' ? 'Xanh' : 'Đỏ'} #${p.number}: ${bestPass.label}`);
@@ -3359,7 +3491,9 @@ export function updateOutfieldAI(
         triggerSlideTackle(p, pokeTargetX, pokeTargetZ, clockSec, runtime, hooks);
         return;
       }
-      if (p.role !== 'CB' || cbConfidentEngage || carrierMistake || distBall < 1.32) {
+      const cb1v2TightWindow =
+        carrierMistake || distBall < 0.88 || (b.x - ownGoalX) * dir <= BOX_DEPTH + 0.25;
+      if (p.role !== 'CB' || cbConfidentEngage || cb1v2TightWindow) {
         triggerStandingTackle(p, pokeTargetX, pokeTargetZ, clockSec, runtime);
         return;
       }
@@ -3391,6 +3525,22 @@ export function updateOutfieldAI(
     (distBall < closestFriendlyOutfieldDist - 0.04 ||
       (Math.abs(distBall - closestFriendlyOutfieldDist) <= 0.04 &&
         (!closestMate || p.id < closestMate.id)));
+  const oppClearlyCloserAtBall = Boolean(
+    !b.inGKHandsId &&
+      enemyClosestToBall &&
+      enemyClosestToBallDist < 2.25 &&
+      enemyClosestToBallDist + 0.65 < distBall &&
+      !carrierMistake
+  );
+  const enemyOwnsBallDropBack = Boolean(
+    enemyControlsBallAtFeet || (oppClearlyCloserAtBall && b.lastTouchTeam !== p.team)
+  );
+  const ballWideOpenForP = Boolean(
+    !b.inGKHandsId &&
+      !enemyControlsBallAtFeet &&
+      !oppClearlyCloserAtBall &&
+      (enemyClosestToBallDist >= 2.8 || distBall <= enemyClosestToBallDist + 0.65)
+  );
   const ballLooseOrMistake =
     !b.inGKHandsId && !isProtectedPassToOther && (!enemyControlsBallAtFeet || carrierMistake);
   const ownSideLooseClaim =
@@ -3400,6 +3550,21 @@ export function updateOutfieldAI(
 
   const cbQuarterMinFromOpp = HALF_L * 1.5; // 27m from opp goal = 9m (1/4 of 36m pitch) from own goal
   const cbDeepOppHalfAvoid = p.role === 'CB' && (b.x - ownGoalX) * dir > HALF_L * 0.5 && distBall > 2.2;
+  const cbFriendlyIncomingPass = Boolean(
+    p.role === 'CB' &&
+      !b.inGKHandsId &&
+      !friendlyControlsBallAtFeet &&
+      !closerTeammateClaimsBall &&
+      !ownGKClaimsInBox &&
+      b.lastTouchTeam === p.team &&
+      b.lastTouchPlayerId !== p.id &&
+      !isProtectedPassToOther &&
+      (isChosenReceiver ||
+        (isClosestFriendlyOutfield &&
+          (b.x - ownGoalX) * dir <= HALF_L * 0.5 + 3.0 &&
+          (distBall < 9.5 || dist2D(p.x, p.z, b.x + b.vx * 0.25, b.z + b.vz * 0.25) < 4.8) &&
+          (distBall <= enemyClosestToBallDist + 1.35 || ballSpeed2D >= 2.5)))
+  );
   const shouldCollectLooseBall =
     ballLooseOrMistake &&
     !cbDeepOppHalfAvoid &&
@@ -3407,8 +3572,9 @@ export function updateOutfieldAI(
     !closerTeammateClaimsBall &&
     !ownGKClaimsInBox &&
     isClosestFriendlyOutfield &&
-    (distBall < Math.min(nearestEnemyDist + 1.4, 7.8) || ownSideLooseClaim);
-  const cbShouldCollectLooseBall = p.role === 'CB' && shouldCollectLooseBall;
+    !oppClearlyCloserAtBall &&
+    (ballWideOpenForP || distBall < Math.min(enemyClosestToBallDist + 0.95, 7.8) || ownSideLooseClaim);
+  const cbShouldCollectLooseBall = p.role === 'CB' && (shouldCollectLooseBall || cbFriendlyIncomingPass);
 
   const ownGKHoldsBall = Boolean(ownGK && b.inGKHandsId === ownGK.id);
   const poss = getTeamPossessionState(players, b);
@@ -3473,6 +3639,35 @@ export function updateOutfieldAI(
     if (!p.lastActionLabel.includes('theo lệnh') && !p.lastActionLabel.includes('bị trớ')) {
       p.lastActionLabel = 'CB chắn khung thành khi GK bị trớ!';
     }
+  } else if (
+    (isChosenReceiver || cbFriendlyIncomingPass) &&
+    !b.inGKHandsId &&
+    !(p.role === 'CB' && cbGkStrandedStatus.stranded)
+  ) {
+    isUrgentSprintEligible = true;
+    const distToLanding = dist2D(p.x, p.z, p.intentX, p.intentZ);
+    if (isChosenReceiver && distBall > 3.6 && b.y > 1.45) {
+      moveX = clamp(p.intentX, -HALF_L + 0.8, HALF_L - 0.8);
+      moveZ = clamp(p.intentZ, -HALF_W + 0.8, HALF_W - 0.8);
+      if (distToLanding < 0.6) {
+        holdWaitMode = true;
+        faceTargetOverride = { x: b.x, z: b.z };
+        p.lastActionLabel = 'Đợi bóng rơi từ GK';
+      } else {
+        moveSpeed = p.role === 'FW_L' || p.role === 'FW_R' ? 4.75 : 4.55;
+        p.lastActionLabel = p.role === 'CB' ? 'CB ưu tiên tiến lên đón nhận đường chuyền!' : 'Chạy tới điểm rơi đường chuyền';
+      }
+    } else {
+      const leadX = b.x + b.vx * 0.14;
+      const leadZ = b.z + b.vz * 0.14;
+      moveX =
+        p.role === 'CB'
+          ? clampFromOwn(dir, leadX, 2.0, cbQuarterMinFromOpp)
+          : clamp(leadX, -HALF_L + 0.6, HALF_L - 0.6);
+      moveZ = clamp(leadZ, -HALF_W + 0.6, HALF_W - 0.6);
+      moveSpeed = p.role === 'FW_L' || p.role === 'FW_R' ? 4.75 : p.role === 'CB' ? 4.65 : 4.35;
+      p.lastActionLabel = p.role === 'CB' ? 'CB ưu tiên tiến lên đón nhận đường chuyền!' : 'Đón đường chuyền';
+    }
   } else if (shouldCollectLooseBall) {
     if (p.role === 'CB') {
       p.markingTargetId =
@@ -3487,10 +3682,14 @@ export function updateOutfieldAI(
         ? clampFromOwn(dir, b.x + b.vx * 0.14, 2.0, cbQuarterMinFromOpp)
         : clamp(b.x + b.vx * 0.14, -HALF_L + 0.5, HALF_L - 0.5);
     moveZ = clamp(b.z + b.vz * 0.14, -HALF_W + 0.5, HALF_W - 0.5);
-    moveSpeed = distBall > 3.2 ? 5.0 : 4.6;
-    desiredAnim = distBall > 3.6 ? 'sprint' : 'run';
+    moveSpeed = ballWideOpenForP ? (distBall > 2.8 ? 5.10 : 4.75) : distBall > 3.2 ? 5.0 : 4.6;
+    desiredAnim = distBall > 3.4 ? 'sprint' : 'run';
     isUrgentSprintEligible = true;
-    p.lastActionLabel = carrierMistake ? 'Lao cắt bóng lỗi đối thủ!' : 'Lao lên thu hồi bóng trống!';
+    p.lastActionLabel = carrierMistake
+      ? 'Lao cắt bóng lỗi đối thủ!'
+      : ballWideOpenForP
+        ? 'Bóng trống đối thủ xa — Lao lên thu hồi bóng trống giữ ngay!'
+        : 'Lao lên thu hồi bóng trống!';
   } else if (
     p.role === 'CB' &&
     !b.inGKHandsId &&
@@ -3519,69 +3718,62 @@ export function updateOutfieldAI(
       const threatFoot = threat ? evaluateEnemyBodyAndFootThreat(threat, ownGoalX, dir) : null;
       const carrierFacingGoalDanger = Boolean(threat && threatFoot?.isFacingGoalDanger);
 
-      if (carrierFacingGoalDanger && threatFoot) {
-        const engageGap = cbConfidentEngage ? 0.62 : 0.78;
-        const footShadeX = threatFoot.strongFootShadeX * 0.75;
-        const footShadeZ = threatFoot.strongFootShadeZ * 0.75;
-        moveX = clampFromOwn(dir, tx + (gx / gLen) * engageGap + footShadeX, 2.0, cbQuarterMinFromOpp);
-        moveZ = clamp(tz + (gz / gLen) * engageGap + footShadeZ, -BOX_WIDTH * 0.49, BOX_WIDTH * 0.49);
+      if (!cbConfidentEngage) {
+        const slot1v2 = computeCB1v2DelayTarget(tx, tz, ownGoalX, dir, cbQuarterMinFromOpp, threatFoot);
+        moveX = slot1v2.x;
+        moveZ = slot1v2.z;
+        faceTargetOverride = { x: p.x + dir * 4.5, z: tz * 0.55 + b.z * 0.45 };
+        isUrgentSprintEligible = dThreat > 1.35 || dist2D(p.x, p.z, moveX, moveZ) > 1.25;
+        moveSpeed = dist2D(p.x, p.z, moveX, moveZ) > 1.45 ? 4.95 : 4.45;
+        desiredAnim = dThreat <= 2.2 ? 'jockey' : 'run';
+        p.lastActionLabel = slot1v2.stoppedAtBoxEdge
+          ? 'CB dừng vạch vòng cấm che góc sút đối thủ (1v2)'
+          : 'CB vừa thủ vừa lùi áp sát che khoảng sút (1v2)';
       } else {
-        // Tight goal-side cushion inside own 1/4 pitch (defending toward home goal, never drifting to touchline)
-        const cushionGap = cbConfidentEngage ? 0.78 : 0.96;
-        const inwardShift =
-          Math.abs(tz) > 0.25 ? -Math.sign(tz) * clamp(Math.abs(tz) * 0.26, 0.42, 1.05) : 0;
-        moveX = clampFromOwn(dir, tx - dir * cushionGap, 2.0, cbQuarterMinFromOpp);
-        moveZ = clamp(tz + inwardShift, -BOX_WIDTH * 0.49, BOX_WIDTH * 0.49);
-      }
+        if (carrierFacingGoalDanger && threatFoot) {
+          const engageGap = 0.62;
+          const footShadeX = threatFoot.strongFootShadeX * 0.75;
+          const footShadeZ = threatFoot.strongFootShadeZ * 0.75;
+          moveX = clampFromOwn(dir, tx + (gx / gLen) * engageGap + footShadeX, 2.0, cbQuarterMinFromOpp);
+          moveZ = clamp(tz + (gz / gLen) * engageGap + footShadeZ, -BOX_WIDTH * 0.49, BOX_WIDTH * 0.49);
+        } else {
+          // Tight goal-side cushion inside own 1/4 pitch (defending toward home goal, never drifting to touchline)
+          const cushionGap = 0.78;
+          const inwardShift =
+            Math.abs(tz) > 0.25 ? -Math.sign(tz) * clamp(Math.abs(tz) * 0.26, 0.42, 1.05) : 0;
+          moveX = clampFromOwn(dir, tx - dir * cushionGap, 2.0, cbQuarterMinFromOpp);
+          moveZ = clamp(tz + inwardShift, -BOX_WIDTH * 0.49, BOX_WIDTH * 0.49);
+        }
 
-      if (ownGK && dist2D(moveX, moveZ, ownGoalX, 0) > 5.2) {
-        const sight = pointToSegmentDist(moveX, moveZ, ownGK.x, ownGK.z, b.x, b.z);
-        if (sight.t > 0.08 && sight.t < 0.92 && sight.dist < 1.0) {
-          const shiftSign = Math.abs(moveZ) > 0.6 ? -Math.sign(moveZ) : moveZ >= b.z ? 1 : -1;
-          moveZ = clamp(moveZ + shiftSign * 0.95, -BOX_WIDTH * 0.49, BOX_WIDTH * 0.49);
+        if (ownGK && dist2D(moveX, moveZ, ownGoalX, 0) > 5.2) {
+          const sight = pointToSegmentDist(moveX, moveZ, ownGK.x, ownGK.z, b.x, b.z);
+          if (sight.t > 0.08 && sight.t < 0.92 && sight.dist < 1.0) {
+            const shiftSign = Math.abs(moveZ) > 0.6 ? -Math.sign(moveZ) : moveZ >= b.z ? 1 : -1;
+            moveZ = clamp(moveZ + shiftSign * 0.95, -BOX_WIDTH * 0.49, BOX_WIDTH * 0.49);
+          }
+        }
+
+        // Back always toward own GK (face upfield toward attacker & ball lane)
+        faceTargetOverride = { x: p.x + dir * 4.5, z: tz * 0.55 + b.z * 0.45 };
+        isUrgentSprintEligible = dThreat > 1.35;
+
+        if (dThreat > 1.65) {
+          moveSpeed = 5.20;
+          desiredAnim = dThreat > 2.8 ? 'sprint' : 'run';
+          p.lastActionLabel = carrierFacingGoalDanger
+            ? 'CB áp sát nhanh che góc hướng nhà!'
+            : 'CB kèm sát hướng nhà (1/4 sân)';
+        } else {
+          moveSpeed = 4.85;
+          desiredAnim = dThreat <= 2.0 ? 'jockey' : 'run';
+          p.lastActionLabel =
+            carrierFacingGoalDanger && threatFoot && threatFoot.strongFootOpenScore >= 0.45
+              ? `CB áp sát chặt bịt chân ${threatFoot.preferredFoot === 'left' ? 'trái' : 'phải'} tìm cơ hội tắc bóng`
+              : carrierFacingGoalDanger
+                ? 'CB áp sát chặt đối thủ hướng nhà tìm cơ hội tắc bóng'
+                : 'CB kèm sát hướng nhà (1/4 sân, lưng về GK)';
         }
       }
-
-      // Back always toward own GK (face upfield toward attacker & ball lane)
-      faceTargetOverride = { x: p.x + dir * 4.5, z: tz * 0.55 + b.z * 0.45 };
-      isUrgentSprintEligible = dThreat > 1.35;
-
-      if (dThreat > 1.65) {
-        moveSpeed = 5.20;
-        desiredAnim = dThreat > 2.8 ? 'sprint' : 'run';
-        p.lastActionLabel = carrierFacingGoalDanger
-          ? 'CB áp sát nhanh che góc hướng nhà!'
-          : 'CB kèm sát hướng nhà (1/4 sân)';
-      } else {
-        moveSpeed = cbConfidentEngage ? 4.85 : 4.55;
-        desiredAnim = dThreat <= 2.0 ? 'jockey' : 'run';
-        p.lastActionLabel =
-          carrierFacingGoalDanger && threatFoot && threatFoot.strongFootOpenScore >= 0.45
-            ? `CB áp sát chặt bịt chân ${threatFoot.preferredFoot === 'left' ? 'trái' : 'phải'} tìm cơ hội tắc bóng`
-            : carrierFacingGoalDanger
-              ? 'CB áp sát chặt đối thủ hướng nhà tìm cơ hội tắc bóng'
-              : 'CB kèm sát hướng nhà (1/4 sân, lưng về GK)';
-      }
-    }
-  } else if (isChosenReceiver && !b.inGKHandsId) {
-    isUrgentSprintEligible = true;
-    const distToLanding = dist2D(p.x, p.z, p.intentX, p.intentZ);
-    if (distBall > 3.6 && b.y > 1.45) {
-      moveX = clamp(p.intentX, -HALF_L + 0.8, HALF_L - 0.8);
-      moveZ = clamp(p.intentZ, -HALF_W + 0.8, HALF_W - 0.8);
-      if (distToLanding < 0.6) {
-        holdWaitMode = true;
-        faceTargetOverride = { x: b.x, z: b.z };
-        p.lastActionLabel = 'Đợi bóng rơi từ GK';
-      } else {
-        moveSpeed = p.role === 'FW_L' || p.role === 'FW_R' ? 4.75 : 4.35;
-        p.lastActionLabel = 'Chạy tới điểm rơi đường chuyền';
-      }
-    } else {
-      moveX = clamp(b.x + b.vx * 0.14, -HALF_L + 0.6, HALF_L - 0.6);
-      moveZ = clamp(b.z + b.vz * 0.14, -HALF_W + 0.6, HALF_W - 0.6);
-      moveSpeed = p.role === 'FW_L' || p.role === 'FW_R' ? 4.75 : 4.35;
-      p.lastActionLabel = 'Đón đường chuyền';
     }
   } else if (
     isPresser &&
@@ -3589,7 +3781,13 @@ export function updateOutfieldAI(
     !b.inGKHandsId &&
     !friendlyControlsBallAtFeet &&
     !closerTeammateClaimsBall &&
-    !ownGKClaimsInBox
+    !ownGKClaimsInBox &&
+    !(
+      (p.role === 'CB' || p.role === 'MF') &&
+      enemyOwnsBallDropBack &&
+      distBall > 2.85 &&
+      (b.x - ownGoalX) * dir < 15.0
+    )
   ) {
     if (p.role === 'CB') {
       p.markingTargetId =
@@ -3630,9 +3828,21 @@ export function updateOutfieldAI(
         p.role === 'CB'
           ? clamp(b.z + b.vz * 0.15, -BOX_WIDTH * 0.49, BOX_WIDTH * 0.49)
           : clamp(b.z + b.vz * 0.15, -HALF_W + 0.5, HALF_W - 0.5);
-      moveSpeed = p.role === 'CB' ? (distBall > 2.4 ? 5.15 : 4.80) : distBall > 3.6 ? 4.95 : 4.45;
-      desiredAnim = distBall > 3.8 ? 'sprint' : 'run';
-      p.lastActionLabel = 'Áp sát tranh bóng';
+      moveSpeed = ballWideOpenForP
+        ? distBall > 2.8
+          ? 5.10
+          : 4.75
+        : p.role === 'CB'
+          ? distBall > 2.4
+            ? 5.15
+            : 4.80
+          : distBall > 3.6
+            ? 4.95
+            : 4.45;
+      desiredAnim = distBall > 3.6 ? 'sprint' : 'run';
+      p.lastActionLabel = ballWideOpenForP
+        ? 'Bóng trống đối thủ xa — Lao lên thu hồi bóng trống giữ ngay!'
+        : 'Áp sát tranh bóng';
     }
   } else {
     if ((ownGKHoldsBall || ownGKClaimsInBox) && ownGK) {

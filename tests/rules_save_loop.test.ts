@@ -116,8 +116,8 @@ describe('Match rules, seeded simulation, low-FPS timestep, and save/load', () =
       simLowFps.step(0.1);
     }
     // At 10 FPS (dt=0.1s), simulation clock advances at ~1.0x pace (not 0.5x slow-motion from old 0.05s clamp!)
-    // Across 20s wall-clock (even with kickoff + full-positioning throw-in pauses), active PLAY clock exceeds 10.0s and matches 60 FPS closely
-    expect(simLowFps.clockSec).toBeGreaterThan(10.0);
+    // Across 20s wall-clock (with kickoff + T3 sideline/corner pauses), active PLAY clock advances normally and matches 60 FPS closely
+    expect(simLowFps.clockSec).toBeGreaterThan(7.5);
     expect(Math.abs(simLowFps.clockSec - sim60Fps.clockSec)).toBeLessThan(1.5);
     expect(simLowFps.ball.x).toBeGreaterThanOrEqual(-HALF_L - 2.5);
     expect(simLowFps.ball.x).toBeLessThanOrEqual(HALF_L + 2.5);
@@ -829,9 +829,9 @@ describe('Match rules, seeded simulation, low-FPS timestep, and save/load', () =
     expect(DEFAULT_BOOKGAME_CONFIG.referee.matchDurationSec).toBe(360);
 
     const sim = new FootballSimulation(DEFAULT_BOOKGAME_CONFIG, new SoundEngine(), [], undefined, [], undefined, [], undefined, null, 260);
-    // Advance until halftime after 180s active PLAY clock (accounting for set-piece & celebration clock pauses)
+    // Advance until halftime after 180s active PLAY clock (accounting for T3 set-piece & celebration clock pauses)
     let halfReached = false;
-    for (let i = 0; i < 320 * 60; i++) {
+    for (let i = 0; i < 460 * 60; i++) {
       sim.step(1 / 60);
       if (sim.half === 2) {
         halfReached = true;

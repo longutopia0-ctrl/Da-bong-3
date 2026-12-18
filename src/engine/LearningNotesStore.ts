@@ -4,6 +4,8 @@ import {
   AIShotNote,
   BallEntity,
   DribbleStyle,
+  GKSkillCategory,
+  GKSkillNote,
   MatchPhase,
   PassStyle,
   PlayerEntity,
@@ -16,6 +18,7 @@ import {
 import {
   CURRENT_NOTES_VERSION,
   DRIBBLE_STYLE_LABELS,
+  GK_SKILL_LABELS,
   MAX_NOTES_PER_STORE,
   PASS_STYLE_LABELS,
   SHOT_STYLE_LABELS,
@@ -23,9 +26,61 @@ import {
   canonicalizeShotSituationKey,
   getShotStylePriorityForKey,
   mergeShotNotes,
+  normalizeGKSkillNote,
 } from '../config/bookGameDefaults';
 import { HALF_L } from '../config/pitchDimensions';
 import { clamp, dist2D, pointToSegmentDist } from './mathUtils';
+
+export interface PendingPassRetention {
+  team: TeamId;
+  situationKey: string;
+  passStyle: PassStyle;
+  receiverId: string;
+  untilSimSec: number;
+}
+
+export interface PendingGKDistribution {
+  team: TeamId;
+  isLong: boolean;
+  createdSimSec: number;
+}
+
+const EMA_ALPHA = 0.14;
+
+function updateSkillMetrics(
+  note: {
+    successCount: number;
+    failCount: number;
+    skillXp?: number;
+    emaSuccessRate?: number;
+  },
+  success: boolean,
+  xpGain: number
+) {
+  const prevEma =
+    typeof note.emaSuccessRate === 'number' && Number.isFinite(note.emaSuccessRate)
+      ? note.emaSuccessRate
+      : (note.successCount + 1) / (note.successCount + note.failCount + 2);
+  note.emaSuccessRate = clamp(prevEma * (1 - EMA_ALPHA) + (success ? 1 : 0) * EMA_ALPHA, 0.05, 0.99);
+  note.skillXp = Math.max(0, Math.round((note.skillXp ?? 0) + xpGain));
+}
+
+function pruneMapToCap<
+  T extends { points?: number; skillXp?: number; emaSuccessRate?: number; lastUpdatedAt?: number }
+>(map: Map<string, T>) {
+  if (map.size <= MAX_NOTES_PER_STORE) return;
+  const keep = Array.from(map.entries())
+    .sort(([, a], [, b]) => {
+      const scoreA = (a.points ?? 0) * 12 + (a.skillXp ?? 0) * 0.4 + (a.emaSuccessRate ?? 0.5) * 15;
+      const scoreB = (b.points ?? 0) * 12 + (b.skillXp ?? 0) * 0.4 + (b.emaSuccessRate ?? 0.5) * 15;
+      return scoreB - scoreA || (b.lastUpdatedAt ?? 0) - (a.lastUpdatedAt ?? 0);
+    })
+    .slice(0, MAX_NOTES_PER_STORE);
+  map.clear();
+  for (const [k, v] of keep) {
+    map.set(k, v);
+  }
+}
 
 export interface PendingShotEvaluation {
   shooterId: string;
@@ -303,13 +358,17 @@ export class LearningNotesStore {
   private shotNotesMap: Map<string, AIShotNote> = new Map();
   private passNotesMap: Map<string, AIPassNote> = new Map();
   private dribbleNotesMap: Map<string, AIDribbleNote> = new Map();
+  private gkNotesMap: Map<GKSkillCategory, GKSkillNote> = new Map();
   private pendingShot: PendingShotEvaluation | null = null;
   private pendingPass: PendingPassEvaluation | null = null;
+  private pendingPassRetention: PendingPassRetention | null = null;
   private pendingDribble: PendingDribbleEvaluation | null = null;
+  private pendingGKDistribution: PendingGKDistribution | null = null;
 
   private onShotNotesChange?: (notes: AIShotNote[]) => void;
   private onPassNotesChange?: (notes: AIPassNote[]) => void;
   private onDribbleNotesChange?: (notes: AIDribbleNote[]) => void;
+  private onGKNotesChange?: (notes: GKSkillNote[]) => void;
 
   constructor(
     initialShotNotes: AIShotNote[] = [],
@@ -317,14 +376,18 @@ export class LearningNotesStore {
     initialPassNotes: AIPassNote[] = [],
     onPassNotesChange?: (notes: AIPassNote[]) => void,
     initialDribbleNotes: AIDribbleNote[] = [],
-    onDribbleNotesChange?: (notes: AIDribbleNote[]) => void
+    onDribbleNotesChange?: (notes: AIDribbleNote[]) => void,
+    initialGKNotes: GKSkillNote[] = [],
+    onGKNotesChange?: (notes: GKSkillNote[]) => void
   ) {
     this.onShotNotesChange = onShotNotesChange;
     this.onPassNotesChange = onPassNotesChange;
     this.onDribbleNotesChange = onDribbleNotesChange;
+    this.onGKNotesChange = onGKNotesChange;
     this.setShotNotes(initialShotNotes, false);
     this.setPassNotes(initialPassNotes, false);
     this.setDribbleNotes(initialDribbleNotes, false);
+    this.setGKNotes(initialGKNotes, false);
   }
 
   public getShotNotes(): AIShotNote[] {
@@ -466,13 +529,58 @@ export class LearningNotesStore {
     clearNoteEntries(this.dribbleNotesMap, this.onDribbleNotesChange);
   }
 
+  public getGKNotes(): GKSkillNote[] {
+    return Array.from(this.gkNotesMap.values()).sort(
+      (a, b) => b.skillXp - a.skillXp || b.points - a.points || b.lastUpdatedAt - a.lastUpdatedAt
+    );
+  }
+
+  public getGKNote(category: GKSkillCategory): GKSkillNote | undefined {
+    return this.gkNotesMap.get(category);
+  }
+
+  public setGKNotes(notes: GKSkillNote[], notify = false) {
+    this.gkNotesMap.clear();
+    for (const n of notes) {
+      if (!n || typeof n !== 'object') continue;
+      const res = normalizeGKSkillNote(n as unknown as Record<string, unknown>);
+      if (res) {
+        this.gkNotesMap.set(res.note.situationKey, res.note);
+      }
+    }
+    if (notify) {
+      this.onGKNotesChange?.(this.getGKNotes());
+    }
+  }
+
+  public deleteGKNote(category: GKSkillCategory) {
+    if (this.gkNotesMap.delete(category)) {
+      this.onGKNotesChange?.(this.getGKNotes());
+    }
+  }
+
+  public clearGKNotes() {
+    if (this.gkNotesMap.size > 0) {
+      this.gkNotesMap.clear();
+      this.onGKNotesChange?.([]);
+    }
+  }
+
   public clearAllPending() {
     this.pendingShot = null;
     this.pendingPass = null;
+    this.pendingPassRetention = null;
     this.pendingDribble = null;
+    this.pendingGKDistribution = null;
   }
 
   public stepPendingTimeouts(clockSec: number, ball: BallEntity) {
+    if (this.pendingPassRetention && clockSec >= this.pendingPassRetention.untilSimSec) {
+      this.awardPassRetentionQuality(true);
+    }
+    if (this.pendingGKDistribution && clockSec - this.pendingGKDistribution.createdSimSec > 3.2) {
+      this.pendingGKDistribution = null;
+    }
     if (this.pendingShot && clockSec - this.pendingShot.createdSimSec > 2.9) {
       this.resolvePendingShotAsFail();
     }
@@ -482,12 +590,12 @@ export class LearningNotesStore {
         const isOwnGK = ball.inGKHandsId.startsWith(`${pp.team}_`);
         if (isOwnGK) {
           if (pp.targetIsGK) {
-            this.resolvePendingPass(true);
+            this.resolvePendingPass(true, undefined, undefined, 'INTERCEPT_LANE', clockSec);
           } else {
             this.pendingPass = null;
           }
         } else {
-          this.resolvePendingPass(false, undefined, 'Thủ môn đối phương bắt giữ bóng', 'INTERCEPT_LANE');
+          this.resolvePendingPass(false, undefined, 'Thủ môn đối phương bắt giữ bóng', 'INTERCEPT_LANE', clockSec);
         }
       } else {
         const ballSpd = Math.hypot(ball.vx, ball.vz);
@@ -497,14 +605,16 @@ export class LearningNotesStore {
             false,
             undefined,
             `Lực chuyền ${pp.powerPct}% quá nhẹ, bóng dừng giữa đường không tới chân đồng đội${pp.targetNumber ? ` #${pp.targetNumber}` : ''}`,
-            'SHORT_WEAK'
+            'SHORT_WEAK',
+            clockSec
           );
         } else if (clockSec - pp.createdSimSec > 2.4) {
           this.resolvePendingPass(
             false,
             undefined,
             `Lực chuyền ${pp.powerPct}% quá nhẹ/chậm, bóng không tới chân đồng đội${pp.targetNumber ? ` #${pp.targetNumber}` : ''}`,
-            'SHORT_WEAK'
+            'SHORT_WEAK',
+            clockSec
           );
         }
       }
@@ -519,6 +629,11 @@ export class LearningNotesStore {
   }
 
   public onGoalScored(scoringTeam: TeamId) {
+    if (this.pendingPassRetention && this.pendingPassRetention.team === scoringTeam) {
+      this.awardPassRetentionQuality(true);
+    } else {
+      this.pendingPassRetention = null;
+    }
     if (this.pendingShot) {
       if (this.pendingShot.team === scoringTeam && !this.pendingShot.isPenalty) {
         this.recordShotNoteOutcome(this.pendingShot, true);
@@ -536,10 +651,18 @@ export class LearningNotesStore {
   }
 
   public onSetPieceStarted(phase: MatchPhase) {
+    this.pendingPassRetention = null;
     if (this.pendingShot) {
       this.resolvePendingShotAsFail();
     }
     const outOfPlay = phase === 'THROW_IN' || phase === 'CORNER' || phase === 'GOAL_KICK';
+    if (this.pendingGKDistribution && outOfPlay) {
+      const dist = this.pendingGKDistribution;
+      this.pendingGKDistribution = null;
+      this.recordGKDistributionOutcome(dist.isLong, false, 'Phát bóng ra ngoài biên mất quyền kiểm soát');
+    } else {
+      this.pendingGKDistribution = null;
+    }
     if (this.pendingPass) {
       if (outOfPlay) {
         const pPct = this.pendingPass.powerPct;
@@ -563,6 +686,9 @@ export class LearningNotesStore {
   }
 
   public onGKInterceptedBall(gk: PlayerEntity) {
+    if (this.pendingPassRetention && gk.team !== this.pendingPassRetention.team) {
+      this.awardPassRetentionQuality(false);
+    }
     if (this.pendingPass) {
       if (gk.team !== this.pendingPass.team) {
         this.resolvePendingPass(false, gk, 'Chuyền quá sâu bị thủ môn đối phương bắt/đẩy mất bóng');
@@ -590,6 +716,126 @@ export class LearningNotesStore {
     }
   }
 
+  public startGKDistribution(team: TeamId, isLong: boolean, clockSec: number) {
+    this.pendingGKDistribution = { team, isLong, createdSimSec: clockSec };
+  }
+
+  public recordGKShotOutcome(
+    category: GKSkillCategory,
+    saved: boolean,
+    hasCurve: boolean,
+    rush1v1: boolean,
+    detailReason: string
+  ) {
+    const existing = this.gkNotesMap.get(category);
+    const now = Date.now();
+    const note: GKSkillNote = existing
+      ? { ...existing }
+      : {
+          version: CURRENT_NOTES_VERSION,
+          situationKey: category,
+          situationLabel: GK_SKILL_LABELS[category],
+          status: 'ACTIVE',
+          points: 0,
+          skillXp: 0,
+          emaSuccessRate: 0.5,
+          rushAggressionBias: 0,
+          curveReadGain: 1.0,
+          dangerZoneBias: 0,
+          distPowerBias: 0,
+          lastReason: '',
+          lessonNote: '',
+          successCount: 0,
+          failCount: 0,
+          failStreak: 0,
+          lastUpdatedAt: now,
+        };
+
+    updateSkillMetrics(note, saved, saved ? 12 : 3);
+    if (saved) {
+      note.successCount += 1;
+      note.failStreak = 0;
+      note.points = clamp(note.points + 2, 0, 10);
+      note.status = 'ACTIVE';
+      if (hasCurve || category === 'SAVE_FAR_CURVE') {
+        note.curveReadGain = clamp(note.curveReadGain + 0.015, 0.85, 1.32);
+      }
+      if (rush1v1 || category === 'CLOSE_1V1') {
+        note.rushAggressionBias = clamp(note.rushAggressionBias + 0.04, -0.95, 1.15);
+      }
+      if (category === 'SAVE_HIGH_TOP_A') {
+        note.dangerZoneBias = clamp(note.dangerZoneBias + 0.015, -0.25, 0.25);
+      }
+    } else {
+      note.failCount += 1;
+      note.failStreak += 1;
+      note.points = Math.max(0, note.points - 1);
+      note.status = note.points >= 2 ? 'ACTIVE' : 'AVOID_FAILED';
+      if (hasCurve || category === 'SAVE_FAR_CURVE') {
+        note.curveReadGain = clamp(note.curveReadGain + 0.035, 0.85, 1.32);
+      }
+      if (rush1v1 || category === 'CLOSE_1V1') {
+        note.rushAggressionBias = clamp(note.rushAggressionBias + 0.14, -0.95, 1.15);
+      }
+      if (category === 'SAVE_HIGH_TOP_A') {
+        note.dangerZoneBias = clamp(note.dangerZoneBias + 0.035, -0.25, 0.25);
+      }
+    }
+    const emaPct = Math.round(note.emaSuccessRate * 100);
+    note.lastReason = detailReason;
+    note.lessonNote = `XP ${note.skillXp} · Hiệu quả ${emaPct}% · Đọc xoáy ${Math.round(note.curveReadGain * 100)}% · Lao 1v1 ${note.rushAggressionBias >= 0 ? '+' : ''}${note.rushAggressionBias.toFixed(2)}m`;
+    note.lastUpdatedAt = now;
+    this.gkNotesMap.set(category, note);
+    this.onGKNotesChange?.(this.getGKNotes());
+  }
+
+  public recordGKDistributionOutcome(isLong: boolean, retained: boolean, detailReason: string) {
+    const category: GKSkillCategory = isLong ? 'DISTRIBUTE_LONG' : 'DISTRIBUTE_SHORT';
+    const existing = this.gkNotesMap.get(category);
+    const now = Date.now();
+    const note: GKSkillNote = existing
+      ? { ...existing }
+      : {
+          version: CURRENT_NOTES_VERSION,
+          situationKey: category,
+          situationLabel: GK_SKILL_LABELS[category],
+          status: 'ACTIVE',
+          points: 0,
+          skillXp: 0,
+          emaSuccessRate: 0.5,
+          rushAggressionBias: 0,
+          curveReadGain: 1.0,
+          dangerZoneBias: 0,
+          distPowerBias: 0,
+          lastReason: '',
+          lessonNote: '',
+          successCount: 0,
+          failCount: 0,
+          failStreak: 0,
+          lastUpdatedAt: now,
+        };
+
+    updateSkillMetrics(note, retained, retained ? 10 : 2);
+    if (retained) {
+      note.successCount += 1;
+      note.failStreak = 0;
+      note.points = clamp(note.points + 2, 0, 10);
+      note.status = 'ACTIVE';
+    } else {
+      note.failCount += 1;
+      note.failStreak += 1;
+      note.points = Math.max(0, note.points - 1);
+      note.status = note.points >= 2 ? 'ACTIVE' : 'AVOID_FAILED';
+      note.distPowerBias = clamp(note.distPowerBias + (isLong ? -0.018 : 0.022), -0.10, 0.12);
+    }
+    const emaPct = Math.round(note.emaSuccessRate * 100);
+    note.lastReason = detailReason;
+    note.lessonNote = `XP ${note.skillXp} · Giữ bóng ${emaPct}% · Lực phát ${note.distPowerBias >= 0 ? '+' : ''}${Math.round(note.distPowerBias * 100)}%`;
+    note.lastUpdatedAt = now;
+    this.gkNotesMap.set(category, note);
+    this.onGKNotesChange?.(this.getGKNotes());
+  }
+
   public onBallTouchedByPlayer(
     byPlayer: PlayerEntity,
     phase: MatchPhase,
@@ -597,21 +843,45 @@ export class LearningNotesStore {
     ballVx: number,
     getTeamDir: (team: TeamId) => number
   ) {
+    if (this.pendingGKDistribution && phase === 'PLAY' && byPlayer.role !== 'GK') {
+      const dist = this.pendingGKDistribution;
+      this.pendingGKDistribution = null;
+      const retained = byPlayer.team === dist.team;
+      this.recordGKDistributionOutcome(
+        dist.isLong,
+        retained,
+        retained
+          ? `GK phát bóng chuẩn cho #${byPlayer.number} giữ nhịp`
+          : `GK phát bóng bị đối thủ #${byPlayer.number} cắt mất`
+      );
+    }
+
+    if (this.pendingPassRetention && phase === 'PLAY') {
+      const ret = this.pendingPassRetention;
+      if (byPlayer.team !== ret.team) {
+        this.awardPassRetentionQuality(false);
+      } else if (byPlayer.id !== ret.receiverId) {
+        // Receiver passed cleanly onward -> award full retention bonus!
+        this.awardPassRetentionQuality(true);
+      }
+    }
+
     if (this.pendingPass && phase === 'PLAY') {
       const pp = this.pendingPass;
       if (byPlayer.id !== pp.passerId) {
         if (byPlayer.team === pp.team) {
-          this.resolvePendingPass(true, byPlayer);
+          this.resolvePendingPass(true, byPlayer, undefined, 'INTERCEPT_LANE', clockSec);
         } else {
           const { reason, failKind } = this.diagnosePassFailureReason(pp, byPlayer);
-          this.resolvePendingPass(false, byPlayer, reason, failKind);
+          this.resolvePendingPass(false, byPlayer, reason, failKind, clockSec);
         }
       } else if (clockSec - pp.createdSimSec > 0.25) {
         this.resolvePendingPass(
           false,
           byPlayer,
           `Đường chuyền không qua người — #${byPlayer.number} phải tự thu hồi bóng`,
-          'INTERCEPT_LANE'
+          'INTERCEPT_LANE',
+          clockSec
         );
       }
     }
@@ -904,11 +1174,33 @@ export class LearningNotesStore {
     return ['SHORT_SAFE', 'MEDIUM_RELAY', 'THROUGH_GROUND', 'THROUGH_LOB', 'LONG_DIRECT', 'BACK_SHIELD_PASS', 'SQUARE_CROSS'];
   }
 
+  private awardPassRetentionQuality(retainedCleanly: boolean) {
+    if (!this.pendingPassRetention) return;
+    const ret = this.pendingPassRetention;
+    this.pendingPassRetention = null;
+    const note = this.passNotesMap.get(ret.situationKey);
+    if (!note) return;
+
+    if (retainedCleanly) {
+      updateSkillMetrics(note, true, 6);
+      note.lastReason = `${note.lastReason.split(' (')[0]} · Giữ nhịp >0.9s (+12 XP)`;
+    } else {
+      updateSkillMetrics(note, false, 1);
+      note.points = Math.max(0, note.points - 1);
+      note.powerBias = clamp((note.powerBias ?? 0) + 0.02, -0.14, 0.14);
+      note.lastReason = 'Chuyền vào thế kẹt — đồng đội mất bóng ngay sau chạm đầu';
+      note.lessonNote = `Giảm lực/tìm khe thoáng hơn (EMA ${Math.round((note.emaSuccessRate ?? 0.5) * 100)}%)`;
+    }
+    note.lastUpdatedAt = Date.now();
+    this.onPassNotesChange?.(this.getPassNotes());
+  }
+
   private resolvePendingPass(
     success: boolean,
     toucher?: PlayerEntity,
     failReason?: string,
-    failKind: 'SHORT_WEAK' | 'OVERHIT_OUT' | 'INTERCEPT_EARLY' | 'INTERCEPT_LANE' | 'MARKED_TARGET' = 'INTERCEPT_LANE'
+    failKind: 'SHORT_WEAK' | 'OVERHIT_OUT' | 'INTERCEPT_EARLY' | 'INTERCEPT_LANE' | 'MARKED_TARGET' = 'INTERCEPT_LANE',
+    clockSec = 0
   ) {
     if (!this.pendingPass) return;
     const pp = this.pendingPass;
@@ -926,7 +1218,7 @@ export class LearningNotesStore {
       const lessonText =
         nextPoints >= 10
           ? `Hoàn hảo 10/10đ: giữ nguyên lực ${pp.powerPct}% và ${styleLabel} chuẩn đến chân cho thế này.`
-          : `Lực ${pp.powerPct}% hợp lý qua khe thoáng (${Math.round(pp.initialLaneOpen * 100)}%) — tiếp tục rèn tới 10/10đ.`;
+          : `Lực ${pp.powerPct}% hợp lý qua khe thoáng (${Math.round(pp.initialLaneOpen * 100)}%) — tiếp tục rèn.`;
 
       if (existing) {
         existing.version = CURRENT_NOTES_VERSION;
@@ -939,6 +1231,7 @@ export class LearningNotesStore {
         existing.lessonNote = lessonText;
         existing.successCount += 1;
         existing.failStreak = 0;
+        updateSkillMetrics(existing, true, 6);
         recordStyleStat(existing, pp.passStyle, true);
         existing.lastUpdatedAt = now;
       } else {
@@ -951,6 +1244,10 @@ export class LearningNotesStore {
           avoidStyles: [],
           points: nextPoints,
           speedAdjustMult: 1,
+          powerBias: 0,
+          leadBias: 0,
+          skillXp: 0,
+          emaSuccessRate: 0.5,
           lastReason: reasonText,
           lessonNote: lessonText,
           successCount: 1,
@@ -958,8 +1255,19 @@ export class LearningNotesStore {
           failStreak: 0,
           lastUpdatedAt: now,
         };
+        updateSkillMetrics(note, true, 6);
         recordStyleStat(note, pp.passStyle, true);
         this.passNotesMap.set(pp.situationKey, note);
+      }
+
+      if (toucher && toucher.role !== 'GK' && clockSec > 0) {
+        this.pendingPassRetention = {
+          team: pp.team,
+          situationKey: pp.situationKey,
+          passStyle: pp.passStyle,
+          receiverId: toucher.id,
+          untilSimSec: clockSec + 0.9,
+        };
       }
     } else {
       const reason = failReason || `Lực chuyền ${pp.powerPct}% (${tierLabel}) lỗi đường chuyền bị bắt bài`;
@@ -972,6 +1280,22 @@ export class LearningNotesStore {
             : failKind === 'INTERCEPT_LANE' && pp.powerPct < 62
               ? clamp(prevMult + 0.04, 0.84, 1.18)
               : prevMult;
+      const prevPowerBias = existing?.powerBias ?? 0;
+      const nextPowerBias =
+        failKind === 'SHORT_WEAK'
+          ? clamp(prevPowerBias + 0.035, -0.14, 0.14)
+          : failKind === 'OVERHIT_OUT'
+            ? clamp(prevPowerBias - 0.035, -0.14, 0.14)
+            : prevPowerBias;
+      const prevLeadBias = existing?.leadBias ?? 0;
+      const isThroughStyle = pp.passStyle === 'THROUGH_GROUND' || pp.passStyle === 'THROUGH_LOB';
+      const nextLeadBias = !isThroughStyle
+        ? prevLeadBias
+        : failKind === 'OVERHIT_OUT'
+          ? clamp(prevLeadBias - 0.12, -0.40, 0.55)
+          : failKind === 'INTERCEPT_EARLY'
+            ? clamp(prevLeadBias + 0.08, -0.40, 0.55)
+            : prevLeadBias;
 
       const powerLessonTail =
         nextMult > prevMult + 0.01
@@ -987,6 +1311,9 @@ export class LearningNotesStore {
         existing.failCount += 1;
         existing.failStreak += 1;
         existing.speedAdjustMult = nextMult;
+        existing.powerBias = nextPowerBias;
+        existing.leadBias = nextLeadBias;
+        updateSkillMetrics(existing, false, 2);
         recordStyleStat(existing, pp.passStyle, false);
         if (existing.points === 0) {
           const nextStyle = rotateZeroPointStyle(existing, pp.passStyle, priority, ALL_PASS_STYLES.length, ALL_PASS_STYLES[0]);
@@ -1011,6 +1338,10 @@ export class LearningNotesStore {
           avoidStyles: [pp.passStyle],
           points: 0,
           speedAdjustMult: nextMult,
+          powerBias: nextPowerBias,
+          leadBias: nextLeadBias,
+          skillXp: 0,
+          emaSuccessRate: 0.5,
           lastReason: `${reason} (-1đ → 0/10đ)`,
           lessonNote: `Xoay vòng thử [${PASS_STYLE_LABELS[nextStyle]}]. ${powerLessonTail}`,
           successCount: 0,
@@ -1018,11 +1349,13 @@ export class LearningNotesStore {
           failStreak: 1,
           lastUpdatedAt: now,
         };
+        updateSkillMetrics(note, false, 2);
         recordStyleStat(note, pp.passStyle, false);
         this.passNotesMap.set(pp.situationKey, note);
       }
     }
 
+    pruneMapToCap(this.passNotesMap);
     this.onPassNotesChange?.(this.getPassNotes());
   }
 
@@ -1064,6 +1397,7 @@ export class LearningNotesStore {
         existing.lessonNote = lesson;
         existing.successCount += 1;
         existing.failStreak = 0;
+        updateSkillMetrics(existing, true, 10);
         recordStyleStat(existing, pd.dribbleStyle, true);
         existing.lastUpdatedAt = now;
       } else {
@@ -1080,8 +1414,11 @@ export class LearningNotesStore {
           successCount: 1,
           failCount: 0,
           failStreak: 0,
+          skillXp: 0,
+          emaSuccessRate: 0.5,
           lastUpdatedAt: now,
         };
+        updateSkillMetrics(note, true, 10);
         recordStyleStat(note, pd.dribbleStyle, true);
         this.dribbleNotesMap.set(pd.situationKey, note);
       }
@@ -1092,6 +1429,7 @@ export class LearningNotesStore {
         existing.situationLabel = pd.situationLabel;
         existing.failCount += 1;
         existing.failStreak += 1;
+        updateSkillMetrics(existing, false, 2);
         recordStyleStat(existing, pd.dribbleStyle, false);
         if (existing.points === 0) {
           const nextStyle = rotateZeroPointStyle(existing, pd.dribbleStyle, priority, ALL_DRIBBLE_STYLES.length, ALL_DRIBBLE_STYLES[0]);
@@ -1120,13 +1458,17 @@ export class LearningNotesStore {
           successCount: 0,
           failCount: 1,
           failStreak: 1,
+          skillXp: 0,
+          emaSuccessRate: 0.5,
           lastUpdatedAt: now,
         };
+        updateSkillMetrics(note, false, 2);
         recordStyleStat(note, pd.dribbleStyle, false);
         this.dribbleNotesMap.set(pd.situationKey, note);
       }
     }
 
+    pruneMapToCap(this.dribbleNotesMap);
     this.onDribbleNotesChange?.(this.getDribbleNotes());
   }
 
@@ -1149,6 +1491,9 @@ export class LearningNotesStore {
         existing.howScored = howScored;
         existing.successCount += 1;
         existing.failStreak = 0;
+        existing.powerBias = clamp((existing.powerBias ?? 0) * 0.94 + (ps.powerPct > 72 ? 0.01 : 0), -0.12, 0.12);
+        existing.angleSafetyBias = clamp((existing.angleSafetyBias ?? 0) * 0.94, -0.14, 0.14);
+        updateSkillMetrics(existing, true, 12);
         recordStyleStat(existing, ps.shotStyle, true);
         existing.lastUpdatedAt = now;
       } else {
@@ -1164,18 +1509,35 @@ export class LearningNotesStore {
           successCount: 1,
           failCount: 0,
           failStreak: 0,
+          skillXp: 0,
+          emaSuccessRate: 0.5,
+          powerBias: 0,
+          angleSafetyBias: 0,
           lastUpdatedAt: now,
         };
+        updateSkillMetrics(note, true, 12);
         recordStyleStat(note, ps.shotStyle, true);
         this.shotNotesMap.set(ps.situationKey, note);
       }
     } else {
       const priorityList = getShotStylePriorityForKey(ps.situationKey);
+      const savedByKeeper = ps.touchedEnemyAfterShot;
       if (existing) {
         existing.version = CURRENT_NOTES_VERSION;
         existing.situationLabel = ps.situationLabel;
         existing.failCount += 1;
         existing.failStreak += 1;
+        existing.powerBias = clamp(
+          (existing.powerBias ?? 0) + (savedByKeeper ? 0.018 : ps.powerPct > 84 ? -0.022 : 0),
+          -0.12,
+          0.12
+        );
+        existing.angleSafetyBias = clamp(
+          (existing.angleSafetyBias ?? 0) + (savedByKeeper ? -0.012 : 0.022),
+          -0.14,
+          0.14
+        );
+        updateSkillMetrics(existing, false, 3);
         recordStyleStat(existing, ps.shotStyle, false);
         if (existing.points === 0) {
           const nextStyle = rotateZeroPointStyle(existing, ps.shotStyle, priorityList, priorityList.length, ALL_SHOT_STYLES[0]);
@@ -1201,19 +1563,19 @@ export class LearningNotesStore {
           successCount: 0,
           failCount: 1,
           failStreak: 1,
+          skillXp: 0,
+          emaSuccessRate: 0.5,
+          powerBias: savedByKeeper ? 0.018 : ps.powerPct > 84 ? -0.022 : 0,
+          angleSafetyBias: savedByKeeper ? -0.012 : 0.022,
           lastUpdatedAt: now,
         };
+        updateSkillMetrics(note, false, 3);
         recordStyleStat(note, ps.shotStyle, false);
         this.shotNotesMap.set(ps.situationKey, note);
       }
     }
 
-    if (this.shotNotesMap.size > MAX_NOTES_PER_STORE) {
-      const keep = this.getShotNotes().slice(0, MAX_NOTES_PER_STORE);
-      this.shotNotesMap.clear();
-      for (const n of keep) this.shotNotesMap.set(n.situationKey, n);
-    }
-
+    pruneMapToCap(this.shotNotesMap);
     this.onShotNotesChange?.(this.getShotNotes());
   }
 }

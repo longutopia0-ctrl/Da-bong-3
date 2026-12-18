@@ -14,8 +14,10 @@ import {
   Pause,
   Play,
   RotateCcw,
+  SlidersHorizontal,
   Volume2,
   VolumeX,
+  X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
@@ -106,6 +108,7 @@ export const MatchHUD: React.FC<MatchHUDProps> = ({
   onTouchZoom,
 }) => {
   const [dockCollapsed, setDockCollapsed] = useState(false);
+  const [utilityOpen, setUtilityOpen] = useState(false);
   const [showRadar, setShowRadar] = useState(true);
   const [expandedRadar, setExpandedRadar] = useState(false);
   const [appliedRecIds, setAppliedRecIds] = useState<string[]>([]);
@@ -116,10 +119,6 @@ export const MatchHUD: React.FC<MatchHUDProps> = ({
     }
   }, [hud.phase]);
 
-  const shot = hud.lastShot;
-  const pass = hud.lastPass;
-  const showShotBar = shot && performance.now() - shot.timestamp < 3200;
-  const showPassBar = pass && performance.now() - pass.timestamp < 2800;
   const radarPlayers = hud.radarPlayers ?? [];
   const ballPos = hud.ballPos ?? { x: 0, z: 0 };
   const leftGoalHome = hud.half === 1;
@@ -145,20 +144,6 @@ export const MatchHUD: React.FC<MatchHUDProps> = ({
               <span className="font-mono-num tabular-nums text-base sm:text-lg">{hud.awayScore}</span>
               <span>ĐỎ</span>
             </div>
-          </div>
-
-          <div
-            className={`px-2.5 py-1 rounded-md border text-xs font-medium max-w-[290px] truncate ${
-              hud.refereeCallType === 'goal'
-                ? 'bg-emerald-950/95 border-emerald-500 text-emerald-300'
-                : hud.refereeCallType === 'foul'
-                  ? 'bg-amber-950/95 border-amber-500 text-amber-300'
-                  : hud.refereeCallType === 'setpiece'
-                    ? 'bg-sky-950/95 border-sky-500 text-sky-300'
-                    : 'bg-slate-950/88 border-slate-800 text-slate-300'
-            }`}
-          >
-            {hud.refereeCall}
           </div>
 
           {showRadar && radarPlayers.length > 0 && (
@@ -352,62 +337,100 @@ export const MatchHUD: React.FC<MatchHUDProps> = ({
           )}
         </div>
 
-        {/* Top-Right Action Buttons */}
-        <div className="pointer-events-auto flex items-center gap-1.5 flex-wrap justify-end">
+        {/* Top-Right Single Toggle Utility Menu */}
+        <div className="pointer-events-auto relative flex flex-col items-end">
           <button
             type="button"
-            onClick={() => setShowRadar((s) => !s)}
-            className={`flex items-center gap-1.5 px-2.5 py-2 rounded-lg border text-xs font-semibold transition-transform active:scale-95 min-h-[40px] whitespace-nowrap shrink-0 ${
-              showRadar
-                ? 'bg-emerald-600/90 hover:bg-emerald-500 border-emerald-400 text-white'
-                : 'bg-slate-900/95 hover:bg-slate-800 border-slate-700 text-slate-300'
+            onClick={() => setUtilityOpen((o) => !o)}
+            aria-expanded={utilityOpen}
+            aria-label="Tiện ích"
+            className={`flex items-center gap-1.5 px-3 py-2 rounded-lg border text-xs font-bold shadow-lg transition-transform active:scale-95 min-h-[44px] whitespace-nowrap shrink-0 ${
+              utilityOpen
+                ? 'bg-amber-500 border-amber-400 text-slate-950'
+                : 'bg-slate-900/95 hover:bg-slate-800 border-slate-700 text-slate-100'
             }`}
-            aria-label="Vị trí"
-            title="Ẩn/hiện bản đồ vị trí tất cả cầu thủ"
           >
-            <MapPin className="w-4 h-4" />
-            <span>Vị trí</span>
+            {utilityOpen ? <X className="w-4 h-4" /> : <SlidersHorizontal className="w-4 h-4" />}
+            <span>Tiện ích</span>
           </button>
 
-          <button
-            onClick={onOpenBookGame}
-            className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs shadow-lg transition-transform active:scale-95 min-h-[40px] whitespace-nowrap shrink-0"
-          >
-            <BookOpen className="w-4 h-4" />
-            <span>BookGame</span>
-          </button>
+          {utilityOpen && (
+            <div className="mt-1.5 flex flex-col gap-1.5 p-2 rounded-xl bg-slate-950/96 border border-slate-700/90 shadow-2xl min-w-[164px]">
+              <button
+                type="button"
+                onClick={() => setShowRadar((s) => !s)}
+                className={`flex items-center justify-between gap-2 px-3 py-2 rounded-lg border text-xs font-semibold transition-transform active:scale-95 min-h-[42px] whitespace-nowrap ${
+                  showRadar
+                    ? 'bg-emerald-600/90 hover:bg-emerald-500 border-emerald-400 text-white'
+                    : 'bg-slate-900 hover:bg-slate-800 border-slate-700 text-slate-300'
+                }`}
+                aria-label="Vị trí"
+              >
+                <span className="flex items-center gap-2">
+                  <MapPin className="w-4 h-4" />
+                  <span>Vị trí</span>
+                </span>
+                <span className="text-[10px] opacity-85">{showRadar ? 'Bật' : 'Tắt'}</span>
+              </button>
 
-          <button
-            onClick={onResetMatch}
-            className="flex items-center gap-1.5 px-2.5 py-2 rounded-lg bg-slate-900/95 hover:bg-slate-800 border border-slate-700 text-slate-100 text-xs font-semibold transition-transform active:scale-95 min-h-[40px] whitespace-nowrap shrink-0"
-            aria-label="Chơi lại"
-          >
-            <RotateCcw className="w-4 h-4" />
-            <span>Chơi lại</span>
-          </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setUtilityOpen(false);
+                  onOpenBookGame();
+                }}
+                className="flex items-center gap-2 px-3 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs shadow transition-transform active:scale-95 min-h-[42px] whitespace-nowrap"
+              >
+                <BookOpen className="w-4 h-4" />
+                <span>BookGame</span>
+              </button>
 
-          <button
-            onClick={onTogglePause}
-            className="p-2 rounded-lg bg-slate-900/95 hover:bg-slate-800 border border-slate-700 text-slate-100 transition-transform active:scale-95 min-w-[40px] min-h-[40px] flex items-center justify-center shrink-0"
-            aria-label={hud.isPaused ? 'Tiếp tục' : 'Tạm dừng'}
-          >
-            {hud.isPaused ? <Play className="w-4 h-4" /> : <Pause className="w-4 h-4" />}
-          </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setUtilityOpen(false);
+                  onResetMatch();
+                }}
+                className="flex items-center gap-2 px-3 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-100 text-xs font-semibold transition-transform active:scale-95 min-h-[42px] whitespace-nowrap"
+                aria-label="Chơi lại"
+              >
+                <RotateCcw className="w-4 h-4" />
+                <span>Chơi lại</span>
+              </button>
 
-          <button
-            onClick={onCycleSpeed}
-            className="px-2.5 py-2 rounded-lg bg-slate-900/95 hover:bg-slate-800 border border-slate-700 text-slate-100 font-mono-num tabular-nums text-xs font-bold min-h-[40px] min-w-[42px] whitespace-nowrap shrink-0"
-          >
-            {hud.simSpeed}x
-          </button>
+              <div className="grid grid-cols-3 gap-1.5">
+                <button
+                  type="button"
+                  onClick={onTogglePause}
+                  className="p-2 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-100 transition-transform active:scale-95 min-h-[42px] flex items-center justify-center"
+                  aria-label={hud.isPaused ? 'Tiếp tục' : 'Tạm dừng'}
+                  title={hud.isPaused ? 'Tiếp tục' : 'Tạm dừng'}
+                >
+                  {hud.isPaused ? <Play className="w-4 h-4" /> : <Pause className="w-4 h-4" />}
+                </button>
 
-          <button
-            onClick={onToggleSound}
-            className="p-2 rounded-lg bg-slate-900/95 hover:bg-slate-800 border border-slate-700 text-slate-100 min-w-[40px] min-h-[40px] flex items-center justify-center shrink-0"
-            aria-label="Âm thanh"
-          >
-            {soundEnabled ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4 text-slate-500" />}
-          </button>
+                <button
+                  type="button"
+                  onClick={onCycleSpeed}
+                  className="px-2 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-100 font-mono-num tabular-nums text-xs font-bold min-h-[42px] whitespace-nowrap flex items-center justify-center"
+                  aria-label="Tốc độ"
+                  title="Đổi tốc độ trận đấu"
+                >
+                  {hud.simSpeed}x
+                </button>
+
+                <button
+                  type="button"
+                  onClick={onToggleSound}
+                  className="p-2 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-100 min-h-[42px] flex items-center justify-center"
+                  aria-label="Âm thanh"
+                  title={soundEnabled ? 'Tắt âm thanh' : 'Bật âm thanh'}
+                >
+                  {soundEnabled ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4 text-slate-500" />}
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       </div>
 
@@ -552,84 +575,8 @@ export const MatchHUD: React.FC<MatchHUDProps> = ({
         </div>
       )}
 
-      {/* Bottom Area: Separate AI Pass & Shot Power Bars + Collapsible Camera Dock + Mobile Zoom/Pan */}
+      {/* Bottom Area: Collapsible Camera Dock + Mobile Zoom/Pan */}
       <div className="flex flex-col items-center gap-2">
-        {(showPassBar || showShotBar) && (
-          <div className="flex flex-wrap items-end justify-center gap-2 max-w-full">
-            {showPassBar && pass && (
-              <div className="bg-slate-950/92 border border-slate-700/90 rounded-lg px-3 py-2 w-64 sm:w-72 shadow-xl">
-                <div className="flex items-center justify-between text-[11px] font-semibold mb-1 gap-2">
-                  <span className={`truncate ${pass.team === 'home' ? 'text-sky-400' : 'text-red-400'}`}>
-                    Lực Chuyền · {pass.passStyleLabel}
-                  </span>
-                  <span className="font-mono-num tabular-nums text-slate-200 shrink-0">
-                    {pass.powerPct}% · {pass.tier === 'LIGHT' ? 'Nhẹ' : pass.tier === 'MEDIUM' ? 'TB' : 'Cao'}
-                  </span>
-                </div>
-                <div className="w-full h-2 bg-slate-800 rounded-full overflow-hidden">
-                  <div
-                    className={`h-full transition-all duration-150 ${
-                      pass.tier === 'LIGHT'
-                        ? 'bg-emerald-400'
-                        : pass.tier === 'MEDIUM'
-                          ? 'bg-cyan-400'
-                          : 'bg-orange-500'
-                    }`}
-                    style={{ width: `${pass.powerPct}%` }}
-                  />
-                </div>
-                <div className="flex justify-between text-[10px] text-slate-400 mt-1 tabular-nums gap-2">
-                  <span>Chuẩn: {pass.accuracyPct}% · {pass.distanceMeters}m</span>
-                  <span>{pass.isLoft ? 'Chuyền bổng' : 'Chuyền sệt'} · {pass.foot === 'left' ? 'Trái' : 'Phải'}</span>
-                </div>
-              </div>
-            )}
-
-            {showShotBar && shot && (
-              <div className="bg-slate-950/92 border border-slate-700 rounded-lg px-3 py-2 w-72 sm:w-80 shadow-xl">
-                <div className="flex items-center justify-between text-[11px] font-semibold mb-1 gap-2">
-                  <span className={`truncate ${shot.team === 'home' ? 'text-sky-400' : 'text-red-400'}`}>
-                    Lực Sút · {shot.isOneTouch ? '1 Chạm · ' : ''}
-                    {shot.shotStyleLabel ||
-                      (shot.tier === 'LIGHT' ? 'Nhẹ' : shot.tier === 'MEDIUM' ? 'Trung bình' : 'Cao')}
-                    {shot.curveDirection && shot.curveDirection !== 'NONE'
-                      ? ` (${shot.curveDirection === 'LEFT' ? 'Xoáy trái' : 'Xoáy phải'})`
-                      : ''}
-                  </span>
-                  <span className="font-mono-num tabular-nums text-slate-200 shrink-0">
-                    {shot.powerPct}% · {shot.foot === 'left' ? 'Trái' : 'Phải'}
-                  </span>
-                </div>
-                <div className="w-full h-2 bg-slate-800 rounded-full overflow-hidden">
-                  <div
-                    className={`h-full transition-all duration-150 ${
-                      shot.tier === 'LIGHT'
-                        ? 'bg-emerald-400'
-                        : shot.tier === 'MEDIUM'
-                          ? 'bg-amber-400'
-                          : 'bg-rose-500'
-                    }`}
-                    style={{ width: `${shot.powerPct}%` }}
-                  />
-                </div>
-                <div className="flex justify-between text-[10px] text-slate-400 mt-1 tabular-nums gap-2">
-                  <span className="truncate">
-                    Chuẩn: {shot.accuracyPct}%
-                    {typeof shot.goalProbPct === 'number' ? ` · Góc mở: ${shot.goalProbPct}%` : ''}
-                    {!shot.bestCornerLabel?.includes('·') && shot.shotHeightMode
-                      ? ` · ${shot.shotHeightMode === 'LOW' ? 'Thấp' : shot.shotHeightMode === 'HIGH' ? 'Cao/Xà' : 'Tầm TB'}`
-                      : ''}
-                  </span>
-                  <span className="shrink-0 truncate max-w-[58%]">
-                    {shot.bestCornerLabel ? `${shot.bestCornerLabel} · ` : ''}
-                    {shot.postureAligned ? 'Đúng tư thế' : 'Lệch tư thế'}
-                  </span>
-                </div>
-              </div>
-            )}
-          </div>
-        )}
-
         {/* Collapsible Unified Camera & AI Focus Dock */}
         <div className="pointer-events-auto flex flex-col items-center max-w-full">
           <button

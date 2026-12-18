@@ -146,6 +146,10 @@ export function spawnRosterPlayers(visionFovDeg: number, rng: RandomFn = Math.ra
     hasGKCommand: null,
     isEjected: false,
     offballRun: null,
+    legPowerPct: 0,
+    legPowerTimer: 0,
+    armContactLeft: 0,
+    armContactRight: 0,
     lastActionLabel: 'Sẵn sàng',
   }));
 }
@@ -364,6 +368,22 @@ export function validateAndRestoreSnapshot(
           ? { ...sp.offballRun }
           : null,
       isEjected: Boolean(sp.isEjected),
+      legPowerPct:
+        typeof sp.legPowerPct === 'number' && Number.isFinite(sp.legPowerPct)
+          ? clamp(sp.legPowerPct, 0, 100)
+          : 0,
+      legPowerTimer:
+        typeof sp.legPowerTimer === 'number' && Number.isFinite(sp.legPowerTimer)
+          ? clamp(sp.legPowerTimer, 0, 2)
+          : 0,
+      armContactLeft:
+        typeof sp.armContactLeft === 'number' && Number.isFinite(sp.armContactLeft)
+          ? clamp(sp.armContactLeft, 0, 1)
+          : 0,
+      armContactRight:
+        typeof sp.armContactRight === 'number' && Number.isFinite(sp.armContactRight)
+          ? clamp(sp.armContactRight, 0, 1)
+          : 0,
       ...(typeof sp.gkDiveTargetY === 'number' && Number.isFinite(sp.gkDiveTargetY)
         ? { gkDiveTargetY: sp.gkDiveTargetY }
         : {}),
